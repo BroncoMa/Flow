@@ -1,0 +1,149 @@
+"""指标计算：历史分位、ERP、最大回撤、相关性、溢价率。"""
+
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+
+from . import config as C
+
+
+def percentile_of_latest(series: pd.Series, prefer_years: int = C.PCT_PREFER_YEARS,
+                         min_years: int = C.PCT_MIN_YEARS) -> tuple[float | None, str | None]:
+    """计算序列最新值在近 prefer_years 年中的分位（%）。
+
+    数据不足 prefer_years 年时降级为近 min_years 年并标注；
+    仍不足则返回 (None, None)（页面显示“数据缺失”）。
+    series: 以日期为索引、按时间升序的数值序列。
+    """
+    if series is None:
+        return None, None
+    s = series.dropna()
+    if s.empty:
+        return None, None
+    s = s.sort_index()
+    latest = float(s.iloc[-1])
+    last_date = s.index.max()
+    for years, label in ((prefer_years, f"近{prefer_years}年"), (min_years, f"近{min_years}年")):
+        cutoff = last_date - pd.DateOffset(years=years)
+        sub = s[s.index >= cutoff]
+        if len(sub) < 10:
+            continue
+        span = (sub.index.max() - sub.index.min()).days / 365.25
+        if span >= years - 0.25:
+            pct = (sub <= latest).mean() * 100.0
+            return round(float(pct), 1), label
+    # 仍不足 3 年：若至少覆盖 1.5 年，用全部可用历史计算并显式标注；否则视为数据缺失
+    sub = s
+    span = (sub.index.max() - sub.index.min()).days / 365.25
+    if len(sub) >= 10 and span >= 1.5:
+        pct = (sub <= latest).mean() * 100.0
+        return round(float(pct), 1), f"可用历史{span:.1f}年（不足3年）"
+    return None, None
+
+
+def window_percentile(series: pd.Series | None, years: float) -> float | None:
+    """最新值在近 years 年窗口内的分位（%）；窗口内数据不足 years-0.25 年则返回 None。"""
+    if series is None:
+        return None
+    s = series.dropna().sort_index()
+    if s.empty:
+        return None
+    last_date = s.index.max()
+    sub = s[s.index >= last_date - pd.Timedelta(days=int(years * 365.25))]
+    if len(sub) < 10:
+        return None
+    span = (sub.index.max() - sub.index.min()).days / 365.25
+    if span < years - 0.25:
+        return None
+    return round(float((sub <= float(s.iloc[-1])).mean() * 100.0), 1)
+
+
+def max_drawdown(close: pd.Series, window: int = 250) -> float | None:
+    """近 window 个交易日最大回撤（%）。"""
+    if close is None:
+        return None
+    c = close.dropna()
+    if len(c) < 20:
+        return None
+    c = c.iloc[-window:]
+    dd = c / c.cummax() - 1.0
+    return round(float(dd.min() * 100.0), 2)
+
+
+def correlation(a_close: pd.Series, b_close: pd.Series, window: int) -> float | None:
+    """两只标的日收益率在近 window 个共同交易日上的相关系数。"""
+    if a_close is None or b_close is None:
+        return None
+    df = pd.concat([a_close.rename("a"), b_close.rename("b")], axis=1).dropna()
+    if len(df) < 20:
+        return None
+    r = df.pct_change().dropna()
+    if len(r) < max(20, int(window * 0.7)):
+        return None
+    r = r.iloc[-window:]
+    if r["a"].std() == 0 or r["b"].std() == 0:
+        return None
+    return round(float(r["a"].corr(r["b"])), 3)
+
+
+def calc_erp(pe_series: pd.Series | None, bond_hist: pd.DataFrame | None) -> tuple[float | None, float | None, str | None]:
+    """股债性价比 ERP = 1/PE − 10 年期国债收益率。
+
+    返回 (最新ERP%, ERP历史分位%, 窗口标签)。需要 PE 历史序列与国债收益率历史对齐。
+    """
+    if pe_series is None or bond_hist is None:
+        return None, None, None
+    pe = pe_series.dropna()
+    pe = pe[pe > 0]
+    if pe.empty or bond_hist is None or bond_hist.empty:
+        return None, None, None
+    b = bond_hist.set_index("date")["cn10y"].sort_index()
+    # 把 PE 序列对齐到债券收益率日期（日频 PE 直接对齐；月频 PE 前向填充）
+    pe_daily = pe.sort_index().reindex(b.index.union(pe.index)).ffill().reindex(b.index)
+    erp = 100.0 / pe_daily - b
+    erp = erp.dropna()
+    if erp.empty:
+        return None, None, None
+    latest = round(float(erp.iloc[-1]), 2)
+    pct, window = percentile_of_latest(erp)
+    return latest, pct, window
+
+
+def calc_tracking_error(etf_growth: pd.Series | None, index_close: pd.Series | None,
+                        window: int = 250) -> float | None:
+    """年化跟踪误差（%）= std(ETF 日增长率 − 指数日收益率) × √252 × 100（ETF_SKILL §2.1 / §7.2）。
+
+    etf_growth: 基金日增长率（小数，已含分红调整，来自东财基金净值历史）；
+    index_close: 指数收盘价序列。以近 window 个共同交易日计算；数据不足返回 None。
+    """
+    if etf_growth is None or index_close is None:
+        return None
+    idx = index_close.sort_index().pct_change()
+    df = pd.concat([etf_growth.rename("etf"), idx.rename("idx")], axis=1).dropna().iloc[-window:]
+    if len(df) < 20:
+        return None
+    te = (df["etf"] - df["idx"]).std() * (252 ** 0.5) * 100.0
+    if math.isnan(te):
+        return None
+    return round(float(te), 3)
+
+
+def calc_premium(price: float | None, nav: float | None) -> float | None:
+    """溢价率 = (市价 − 单位净值) / 单位净值。溢价为正、折价为负。"""
+    try:
+        if price is None or nav is None or math.isnan(price) or math.isnan(nav) or nav <= 0:
+            return None
+        return round((price / nav - 1.0) * 100.0, 2)
+    except Exception:
+        return None
+
+
+def pct_change(new: float | None, old: float | None) -> float | None:
+    try:
+        if new is None or old is None or old == 0:
+            return None
+        return round((new - old) / abs(old) * 100.0, 2)
+    except Exception:
+        return None

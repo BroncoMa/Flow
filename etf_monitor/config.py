@@ -1,0 +1,120 @@
+"""全局配置：路径、默认标的池、指数映射与规则阈值。"""
+
+from pathlib import Path
+
+from . import rules_config as RC
+
+APP_NAME = "ETF 核心卫星配置与监控工具"
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+CACHE_DIR = DATA_DIR / "cache"
+EXPORT_DIR = DATA_DIR / "exports"
+DB_PATH = DATA_DIR / "etf_monitor.db"
+
+# ---------------------------------------------------------------------------
+# 默认标的池（2026-12-21 持仓快照，13 只；恒生科技、自由现金流已清仓）
+# index_code 为估值所用的跟踪指数代码（中证系可直接取 PE/股息率；留空表示无估值源）
+# ---------------------------------------------------------------------------
+DEFAULT_POOL = [
+    {"code": "513920", "name": "央企40", "index_code": ""},
+    {"code": "511360", "name": "短融ETF", "index_code": ""},
+    {"code": "510500", "name": "500ETF", "index_code": "000905"},
+    {"code": "515070", "name": "AI智能", "index_code": "930713"},
+    {"code": "561380", "name": "电网ETF", "index_code": "931994"},
+    {"code": "510300", "name": "300ETF", "index_code": "000300"},
+    {"code": "511130", "name": "国债30年", "index_code": ""},
+    {"code": "589000", "name": "科创综指", "index_code": "000680"},
+    {"code": "159513", "name": "纳指大成", "index_code": ""},
+    {"code": "159915", "name": "创业板", "index_code": "399006"},
+    {"code": "518680", "name": "金ETF", "index_code": ""},
+    {"code": "159866", "name": "日经ETF", "index_code": ""},
+    {"code": "159920", "name": "恒生ETF", "index_code": ""},
+]
+
+# 指数为代理（非 ETF 直接跟踪）时的说明，会写入诊断备注与日报
+PROXY_NOTES = {
+    "561380": "代理：中证电网设备主题指数(931994)（原指数恒生A股电网设备无本地估值源）",
+}
+
+# 常见 ETF -> 跟踪指数代码（新增标的时若未填 index_code 可自动带出）
+INDEX_MAP = {
+    "510300": "000300",
+    "510500": "000905",
+    "510050": "000016",
+    "512100": "000852",
+    "515070": "930713",
+    "589000": "000680",
+    "588000": "000688",
+    "159915": "399006",
+    "159949": "399673",
+    "510880": "000015",
+    "515180": "000922",
+    "512890": "000922",
+    "159326": "931994",
+    "561380": "931994",
+}
+
+# 乐咕乐股指数 PE/PB（月度历史）支持的指数
+LEGU_SYMBOL = {
+    "000016": "上证50",
+    "000300": "沪深300",
+    "000905": "中证500",
+    "000852": "中证1000",
+    "000015": "上证红利",
+    "399673": "创业板50",
+}
+
+# 没有直接数据源、用代理指数估值的映射（页面与日报中会显式标注“代理”）
+LEGU_PROXY = {
+    "399006": "创业板50",  # 创业板指 -> 以创业板50 月度估值作为代理
+}
+
+# 行动/诊断类型
+TYPE_CORE = "core"
+TYPE_SATELLITE = "satellite"
+TYPE_ELIMINATE = "eliminate"
+TYPE_UNCLASSIFIED = "unclassified"
+
+TYPE_LABELS = {
+    TYPE_CORE: "核心",
+    TYPE_SATELLITE: "卫星",
+    TYPE_ELIMINATE: "淘汰",
+    TYPE_UNCLASSIFIED: "未分类",
+}
+LABEL_TO_TYPE = {v: k for k, v in TYPE_LABELS.items()}
+
+# ---------------------------------------------------------------------------
+# 规则阈值（PRD 6.1 / 6.2）
+# ---------------------------------------------------------------------------
+PE_PCT_LOW = 30.0        # <30% 低估
+PE_PCT_HIGH = 70.0       # >70% 偏高
+PE_PCT_EXTREME = 90.0    # >90% 高估
+DIV_YIELD_LOW = 5.0      # 股息率 >=5% 低估
+DIV_YIELD_HIGH = 4.0     # 股息率 <4% 偏高；4%~5% 合理
+# QDII 溢价分级（2% / 5% / 8%，见 rules_config.PREMIUM_TIERS）
+PREMIUM_NOTICE = 2.0     # >2% 溢价关注
+PREMIUM_WARN = 5.0       # >5% 高溢价警告
+PREMIUM_STRONG = 8.0     # >8% 强溢价警告
+CORR_WARN = 0.9          # 相关性 >0.9 重复配置
+DEVIATION_WARN = RC.REBALANCE["deviation_pp"]   # 权重偏离 ±5pp 触发再平衡
+REBALANCE_QUARTER_MONTHS = RC.REBALANCE["quarter_months"]  # 季度再平衡检查窗口
+
+# 历史分位窗口
+PCT_PREFER_YEARS = 5
+PCT_MIN_YEARS = 3
+
+# 诊断表字段顺序
+DIAG_COLUMNS = [
+    "date", "code", "name", "type", "index_code",
+    "price", "nav", "nav_date", "shares", "cost_price",
+    "market_value", "current_weight", "target_weight", "deviation",
+    "pe", "pe_pct", "pe_window", "pb", "pb_pct", "pb_window",
+    "dividend_yield", "erp", "erp_pct",
+    "max_drawdown_250d", "corr_60d", "corr_250d", "dup_code", "dup_corr", "premium_rate",
+    "pnl_amount", "pnl_pct",
+    "anchor_name", "anchor_value", "anchor_judge", "anchor_state",
+    "anchor_priority", "anchor_action", "anchor_reason",
+    "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "quality_note",
+    "status_tag", "tags", "data_date", "valuation_date", "notes",
+    "is_dividend", "is_qdii", "is_bond", "is_commodity",
+]
