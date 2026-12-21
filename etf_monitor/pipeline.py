@@ -17,6 +17,7 @@ from . import metrics as M
 from . import quality as Q
 from . import rules as R
 from . import rules_config as RC
+from . import satellite as SAT
 from . import storage as S
 from .datasource import DataSource
 
@@ -103,10 +104,85 @@ def _fetch_index_bundle(ds: DataSource, idx: str) -> dict:
     return {"hist": hist, "value": val, "legu_pe": legu_pe, "legu_pb": legu_pb, "proxy": proxy}
 
 
+def _build_satellite_candidates(ds: DataSource, pool_codes: list[str], list_map: dict,
+                                bench_close, exclude: set[str]) -> pd.DataFrame:
+    """为卫星池中未持仓的行业 ETF 构建轻量诊断行（行情/成交额/趋势/估值分位；缺失降级）。"""
+    rows: list[dict] = []
+    for c in pool_codes:
+        if c in exclude:
+            continue
+        try:
+            info = list_map.get(c, {})
+            meta_sat = RC.SATELLITE_POOL_META.get(c, {})
+            hist = ds.fetch_etf_hist(c)
+            close_series = None
+            price = None
+            data_date = ""
+            if hist is not None and not hist.empty and "close" in hist.columns:
+                close_series = hist.set_index("date")["close"].astype(float)
+                price = float(close_series.iloc[-1])
+                data_date = close_series.index.max().strftime("%Y-%m-%d")
+            if price is None:
+                price = _num(info.get("price"))
+            avg_amount_20d = None
+            if hist is not None and not hist.empty and {"volume", "close"}.issubset(hist.columns):
+                amt = (pd.to_numeric(hist["volume"], errors="coerce") * pd.to_numeric(hist["close"], errors="coerce")).dropna()
+                if len(amt) >= 5:
+                    avg_amount_20d = round(float(amt.tail(20).mean()) / 1e8, 3)
+            pe = pe_pct = pb = pb_pct = None
+            idx = C.INDEX_MAP.get(c, "")
+            if idx:
+                try:
+                    d = _fetch_index_bundle(ds, idx)
+                    hist_i, val = d.get("hist"), d.get("value")
+                    pe_series = None
+                    if hist_i is not None and not hist_i.empty and "pe_ttm" in hist_i.columns and hist_i["pe_ttm"].notna().any():
+                        pe_series = hist_i.set_index("date")["pe_ttm"].astype(float).dropna()
+                        pe = round(float(pe_series.iloc[-1]), 2)
+                    legu_pe = d.get("legu_pe")
+                    if pe_series is None and legu_pe is not None and not legu_pe.empty:
+                        pe_series = legu_pe.set_index("date")["value"].astype(float).dropna()
+                        pe = round(float(pe_series.iloc[-1]), 2)
+                    if pe_series is not None and not pe_series.empty:
+                        pe_pct, _ = M.percentile_of_latest(pe_series)
+                    legu_pb = d.get("legu_pb")
+                    if legu_pb is not None and not legu_pb.empty:
+                        pb_series = legu_pb.set_index("date")["value"].astype(float).dropna()
+                        pb = round(float(pb_series.iloc[-1]), 2)
+                        pb_pct, _ = M.percentile_of_latest(pb_series)
+                    if val and pe is None:
+                        pe = _num(val.get("pe1"))
+                except Exception:
+                    pass
+            rows.append({
+                "code": c,
+                "name": str(info.get("name") or meta_sat.get("name") or c),
+                "price": round(price, 4) if price is not None else None,
+                "shares": 0.0, "market_value": 0.0, "current_weight": 0.0,
+                "pnl_pct": None, "pe": pe, "pe_pct": pe_pct, "pb": pb, "pb_pct": pb_pct,
+                "avg_amount_20d": avg_amount_20d,
+                "ret_20d": M.period_return(close_series, RC.SATELLITE_ROTATION["trend_lookback_days"]) if close_series is not None else None,
+                "ret_60d": M.period_return(close_series, RC.SATELLITE_ROTATION["excess_lookback_days"]) if close_series is not None else None,
+                "excess_60d": M.relative_excess(close_series, bench_close, RC.SATELLITE_ROTATION["excess_lookback_days"]) if close_series is not None and bench_close is not None else None,
+                "above_ma20": (lambda v: int(v) if v is not None else None)(M.ma_position(close_series, RC.SATELLITE_ROTATION["ma_window"]) if close_series is not None else None),
+                "pool_type": "satellite",
+                "data_date": data_date,
+                "notes": "卫星池候选（未持仓）",
+            })
+        except Exception:
+            continue
+    return pd.DataFrame(rows)
+
+
 def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFrame,
                 total_assets: float, cash: float) -> RefreshResult:
     ds = DataSource()
     codes = [c for c in codes if c]
+    S.init_db()
+    sat_pool_cfg = S.get_config("satellite_pool", None)
+    if not isinstance(sat_pool_cfg, list):
+        sat_pool_cfg = [p["code"] for p in RC.SATELLITE_POOL]
+    sat_pool_codes = [str(c).zfill(6) for c in sat_pool_cfg if str(c).strip()]
 
     etf_list = ds.fetch_etf_list()
     list_map: dict = {}
@@ -271,7 +347,17 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
         if flags["is_qdii"] and premium is None:
             notes.append("QDII 溢价率数据缺失（缺净值或市价）")
         elif flags["is_qdii"] and nav_date and data_date and nav_date < data_date:
-            notes.append(f"净值为 {nav_date}，滞后于行情日 {data_date}")
+            # 净值滞后口径谨慎备注（不改变溢价档位与 P4 结论）
+            try:
+                d0, d1 = pd.to_datetime(nav_date), pd.to_datetime(data_date)
+                lag_days = max(len(pd.bdate_range(d0, d1)) - 1, 1)
+            except Exception:
+                lag_days = 1
+            lag_txt = "一个交易日" if lag_days <= 1 else f"{lag_days}个交易日"
+            notes.append(
+                f"QDII净值滞后{lag_txt}（{nav_date}），溢价率{premium:.2f}%基于滞后净值，"
+                "实际溢价可能偏高/偏低，仅作方向性参考；需结合场内实时买一/卖一判断"
+            )
 
         # ---- 替代估值锚（无 PE 分位品种：QDII/港股红利/港股/日经/长债/短融/黄金）----
         anchor = A.evaluate(c, {
@@ -291,37 +377,36 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             if len(amt) >= 5:
                 avg_amount_20d = round(float(amt.tail(20).mean()) / 1e8, 3)
         tracking_error = None
+        tracking_difference = None
         if idx and idx in idx_data:
             ih = (idx_data.get(idx) or {}).get("hist")
             nav_hist = nav_hists.get(c)
-            # 代理指数（如 561380/399006）不是 ETF 直接跟踪的指数，跟踪误差无意义 -> 记为缺失
+            # 代理指数（如 561380/399006）不是 ETF 直接跟踪的指数，跟踪误差/差异无意义 -> 记为缺失
             is_proxy = bool((idx_data.get(idx) or {}).get("proxy")) or (c in C.PROXY_NOTES)
             if (not is_proxy and ih is not None and not ih.empty and "close" in ih.columns
                     and nav_hist is not None and not nav_hist.empty):
                 growth = nav_hist.set_index("date")["growth"].astype(float).dropna()
-                tracking_error = M.calc_tracking_error(growth, ih.set_index("date")["close"].astype(float))
+                idx_close = ih.set_index("date")["close"].astype(float)
+                tracking_error = M.calc_tracking_error(growth, idx_close)
+                tracking_difference = M.calc_tracking_difference(growth, idx_close)
         q = Q.evaluate(fund_scale, avg_amount_20d, tracking_error)
         # 新基金 TE 备注：成立/数据窗口 < NEW_FUND_YEARS 年且质量因 TE 不达标时，提示 TE 参考意义有限
-        if tracking_error is not None and q.get("quality_grade") == RC.QUALITY_GRADES["fail"]:
-            nh = nav_hists.get(c)
-            if nh is not None and not nh.empty and "date" in nh.columns:
-                try:
-                    d0 = pd.to_datetime(nh["date"].min())
-                    d1 = pd.to_datetime(nh["date"].max())
-                    yrs = (d1 - d0).days / 365.25
-                    if yrs < RC.NEW_FUND_YEARS:
-                        notes.append(
-                            f"新基金（数据窗口约 {yrs:.1f} 年 / {len(nh)} 个交易日 <{RC.NEW_FUND_YEARS:.0f} 年），"
-                            f"TE {tracking_error:.3f}% 参考意义有限"
-                        )
-                except Exception:
-                    pass
+        nh_tmp = nav_hists.get(c)
+        if tracking_error is not None and nh_tmp is not None and not nh_tmp.empty and "date" in nh_tmp.columns:
+            nf_note = Q.new_fund_note(
+                tracking_error, q.get("quality_grade"),
+                nh_tmp["date"].min(), nh_tmp["date"].max(), len(nh_tmp),
+            )
+            if nf_note:
+                notes.append(nf_note)
         # 综合费率（管理费 + 托管费，%），用于重复配置取舍（权重 -> 估值 -> 费率）
         fee_rate = None
         mf = _parse_fee_pct(finfo.get("mgmt_fee"))
         cf = _parse_fee_pct(finfo.get("cust_fee"))
         if mf is not None or cf is not None:
             fee_rate = round((mf or 0.0) + (cf or 0.0), 3)
+        # 费率长期损耗提示（相对基准费率复利拖累；fee >= warn_fee 才提示）
+        fee_tip = Q.fee_drag_note(fee_rate)
 
         # ---- 持仓与权重 ----
         shares = _num(hold.get(c, {}).get("shares")) or 0.0
@@ -340,10 +425,14 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             if pnl_pct <= RC.STOP_LOSS["loss_pct"] and cur_w < RC.STOP_LOSS["weight_max"]:
                 stop_loss = 1
 
-        # ---- 回撤 / 相关性 ----
+        # ---- 回撤 / 相关性 / 趋势确认（卫星轮动用）----
         mdd = M.max_drawdown(close_series) if close_series is not None else None
         corr60 = M.correlation(close_series, bench_close, 60) if close_series is not None and bench_close is not None else None
         corr250 = M.correlation(close_series, bench_close, 250) if close_series is not None and bench_close is not None else None
+        ret20 = M.period_return(close_series, RC.SATELLITE_ROTATION["trend_lookback_days"]) if close_series is not None else None
+        ret60 = M.period_return(close_series, RC.SATELLITE_ROTATION["excess_lookback_days"]) if close_series is not None else None
+        excess60 = M.relative_excess(close_series, bench_close, RC.SATELLITE_ROTATION["excess_lookback_days"]) if close_series is not None and bench_close is not None else None
+        above_ma20 = M.ma_position(close_series, RC.SATELLITE_ROTATION["ma_window"]) if close_series is not None else None
 
         # ---- RSI6（辅助止盈提示，不生成卖出指令）----
         rsi6 = M.rsi(close_series, RC.RSI["period"]) if close_series is not None else None
@@ -387,9 +476,13 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             "anchor_name": None, "anchor_value": None, "anchor_judge": None, "anchor_state": None,
             "anchor_priority": None, "anchor_action": None, "anchor_reason": None,
             "fund_scale": fund_scale, "avg_amount_20d": avg_amount_20d, "tracking_error": tracking_error,
+            "tracking_difference": tracking_difference,
             "quality_grade": q["quality_grade"], "quality_note": q["quality_note"],
-            "fee_rate": fee_rate, "stop_loss": stop_loss,
+            "fee_rate": fee_rate, "fee_tip": fee_tip, "stop_loss": stop_loss,
             "grid_up_pct": grid_up_override, "grid_down_pct": grid_down_override,
+            "ret_20d": ret20, "ret_60d": ret60, "excess_60d": excess60,
+            "above_ma20": int(above_ma20) if above_ma20 is not None else None,
+            "pool_type": str(meta.get("pool_type") or "core"),
             "status_tag": "",
             "tags": [],
             "data_date": data_date,
@@ -398,6 +491,8 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             **flags,
         }
         row["status_tag"], row["tags"] = R.classify(row)
+        if row.get("pool_type") == "satellite" and "卫星池" not in row["tags"]:
+            row["tags"].append("卫星池")
         if anchor:
             for k in ("anchor_name", "anchor_value", "anchor_judge", "anchor_state",
                       "anchor_priority", "anchor_action", "anchor_reason"):
@@ -416,7 +511,8 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             "code": c, "name": name, "type": row["type"],
             "target_weight": tgt_w, "index_code": idx,
             "dividend_yield_override": div_override,
-            "grid_up_pct": grid_up_override, "grid_down_pct": grid_down_override, **flags,
+            "grid_up_pct": grid_up_override, "grid_down_pct": grid_down_override,
+            "pool_type": row.get("pool_type") or "core", **flags,
         })
 
     diag = pd.DataFrame(rows)
@@ -427,6 +523,14 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
 
     snapshot_date = max([r["data_date"] for r in rows if r["data_date"]], default=datetime.now().strftime("%Y-%m-%d"))
     diag["date"] = snapshot_date
+
+    # 卫星轮动参考（独立 P7 分支）：卫星池未持仓候选 + 持仓 pool_type=satellite
+    try:
+        sat_candidates = _build_satellite_candidates(ds, sat_pool_codes, list_map, bench_close, set(codes))
+        satellite_result = SAT.evaluate(diag, sat_candidates, total_assets or 0.0, sat_pool_codes)
+    except Exception as e:  # noqa: BLE001
+        ds.warnings.append(f"卫星轮动计算降级：{e}")
+        satellite_result = SAT.evaluate(diag, pd.DataFrame(), total_assets or 0.0, sat_pool_codes)
 
     has_holdings = any((r["shares"] or 0) > 0 for r in rows)
     has_targets = sum((r["target_weight"] or 0) for r in rows) > 0
@@ -442,11 +546,15 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
     S.init_db()
     S.save_snapshot(snapshot_date, diag)
     S.save_signals(snapshot_date, signals)
+    # 批次跟踪（R-63）：按行动清单自动建批次（幂等）
+    S.sync_batches(signals, snapshot_date)
     if new_instruments:
         S.save_instruments(pd.DataFrame(new_instruments))
     S.set_config("total_assets", total_assets or 0.0)
     S.set_config("cash_available", cash or 0.0)
     S.set_config("market_state", json.dumps(market_state, ensure_ascii=False))
+    S.set_config("satellite_rotation", satellite_result)
+    S.set_config("satellite_pool", sat_pool_codes)
     S.set_config("last_refresh_at", datetime.now().isoformat(timespec="seconds"))
     # 口径对账：快照日期（本次刷新/持仓录入日） vs 行情日期（最近交易日收盘）
     S.set_config("snapshot_date", datetime.now().strftime("%Y-%m-%d"))

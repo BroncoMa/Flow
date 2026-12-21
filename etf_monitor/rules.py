@@ -69,10 +69,28 @@ def classify(row: dict) -> tuple[str, list[str]]:
         tags.append("重复配置")
     if row.get("stop_loss"):
         tags.append("止损→淘汰池")
+    if str(row.get("pool_type") or "") == "satellite" and "卫星池" not in tags:
+        tags.append("卫星池")
     return status, tags
 
 
 _STATUS_RANK = {"低估": 0, "合理": 1, "偏高": 2, "高估": 3}
+
+
+def liquidity_tip(avg_amount_20d: float | None) -> str | None:
+    """流动性差 ETF 拆分多日提示（20日均成交额，单位亿元）。
+
+    < low_amount_yi：流动性偏低，建议拆分多日交易；
+    < split_amount_yi：建议分 2~3 日执行；其余/缺失不提示。
+    """
+    v = _num(avg_amount_20d)
+    if v is None:
+        return None
+    if v < RC.LIQUIDITY_TIP["low_amount_yi"]:
+        return f"该ETF日均成交额偏低（{v:.2f}亿），建议拆分多日交易"
+    if v < RC.LIQUIDITY_TIP["split_amount_yi"]:
+        return f"日均成交额 {v:.2f}亿，建议分2~3日执行"
+    return None
 
 
 def _pick_keep(a: dict, b: dict, has_targets: bool, has_holdings: bool) -> tuple[dict, dict, str]:
@@ -121,6 +139,11 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
         code = r["code"]
         if code in assigned:
             return
+        # 流动性差 ETF 拆分多日提示：仅在带金额建议时追加（流动性提示在前，不改变优先级与理由口径）
+        if amount:
+            tip = liquidity_tip(r.get("avg_amount_20d"))
+            if tip:
+                reason = f"{reason}；{tip}"
         assigned[code] = {
             "code": code,
             "name": r.get("name"),
@@ -299,6 +322,13 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
                 if rebalance_window:
                     reason += "；当前处于季度再平衡检查窗口（3/6/9/12月）"
                 put(r, "P2", "建议补仓", reason, actual, shares)
+                # QDII 分批计划信息（供 execution_batches 建批次：plan_batches=3、batch_amount=计划金额/3）
+                if r.get("is_qdii") and shares > 0:
+                    gate = RC.QDII_BUY_GATE
+                    plan = round(min(gap, max(cash, 0.0)), 2)
+                    assigned[r["code"]]["plan_batches"] = gate["batches"]
+                    assigned[r["code"]]["plan_amount"] = plan
+                    assigned[r["code"]]["batch_amount"] = round(plan / gate["batches"], 2)
             elif dev >= C.DEVIATION_WARN:
                 amt = dev / 100.0 * total_assets
                 if price and price > 0:
@@ -308,10 +338,15 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
                     actual = round(shares * price, 2)
                 else:
                     shares, actual = 0, round(amt, 2)
-                reason = f"当前权重 {cur:.1f}%，目标 {tgt:.1f}%，超配 {dev:+.1f} 个百分点，建议减仓"
+                if tgt <= 0:
+                    action = "建议清仓（目标权重 0%）"
+                    reason = f"当前权重 {cur:.1f}%，目标 0.0%，超配 {dev:+.1f} 个百分点（目标权重为 0）→ 建议清仓"
+                else:
+                    action = "建议减仓"
+                    reason = f"当前权重 {cur:.1f}%，目标 {tgt:.1f}%，超配 {dev:+.1f} 个百分点，建议减仓"
                 if rebalance_window:
                     reason += "；当前处于季度再平衡检查窗口（3/6/9/12月）"
-                put(r, "P3", "建议减仓", reason, actual, shares)
+                put(r, "P3", action, reason, actual, shares)
 
     # ---------------- 替代锚触发的建议（优先级 P3/P4；不得低于 P4，见 anchors.evaluate） ----------------
     for r in rows:

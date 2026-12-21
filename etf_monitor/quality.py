@@ -62,3 +62,67 @@ def evaluate(scale_yi: float | None, avg_amount_yi: float | None,
     else:
         grade = RC.QUALITY_GRADES["pass"]
     return {"quality_grade": grade, "quality_note": "；".join(parts)}
+
+
+def fee_drag_pct(fee_rate: float | None, base_fee: float | None = None,
+                 years: int | None = None) -> float | None:
+    """相对基准费率的复利拖累（%）= [(1 - base/100)^years - (1 - fee/100)^years] × 100。"""
+    if fee_rate is None:
+        return None
+    try:
+        import math
+
+        f = float(fee_rate)
+        if math.isnan(f):
+            return None
+        base = RC.FEE_DRAG["base_fee"] if base_fee is None else float(base_fee)
+        yrs = RC.FEE_DRAG["years"] if years is None else int(years)
+        drag = ((1.0 - base / 100.0) ** yrs - (1.0 - f / 100.0) ** yrs) * 100.0
+        return round(float(drag), 3)
+    except Exception:
+        return None
+
+
+def fee_drag_note(fee_rate: float | None) -> str | None:
+    """费率长期损耗提示：fee >= warn_fee 时输出文案；<=0.25% 或缺失不提示。"""
+    if fee_rate is None:
+        return None
+    try:
+        import math
+
+        f = float(fee_rate)
+        if math.isnan(f):
+            return None
+    except Exception:
+        return None
+    if f < RC.FEE_DRAG["warn_fee"]:
+        return None
+    drag = fee_drag_pct(f)
+    if drag is None:
+        return None
+    return (
+        f"年费率{f:.2f}%，持有{RC.FEE_DRAG['years']}年相对"
+        f"{RC.FEE_DRAG['base_fee']:.2f}%基准多损耗约{drag:.1f}%"
+    )
+
+
+def new_fund_note(tracking_error: float | None, quality_grade: str | None,
+                  first_date, last_date, nav_rows: int, years_threshold: float | None = None) -> str | None:
+    """新基金 TE 备注：成立/数据窗口 < years_threshold 年且质量因 TE 不达标时，提示 TE 参考意义有限。"""
+    if tracking_error is None or quality_grade != RC.QUALITY_GRADES["fail"]:
+        return None
+    try:
+        import pandas as pd
+
+        d0 = pd.to_datetime(first_date)
+        d1 = pd.to_datetime(last_date)
+        yrs = (d1 - d0).days / 365.25
+    except Exception:
+        return None
+    thr = RC.NEW_FUND_YEARS if years_threshold is None else years_threshold
+    if yrs < thr:
+        return (
+            f"新基金（数据窗口约 {yrs:.1f} 年 / {nav_rows} 个交易日 <{thr:.0f} 年），"
+            f"TE {tracking_error:.3f}% 参考意义有限"
+        )
+    return None

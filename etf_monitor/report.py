@@ -87,6 +87,11 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
         f"- 再平衡规则：偏离目标权重 >{ps['deviation_pp']:.0f}pp 触发（P2/P3）；"
         f"季度检查窗口 {'/'.join(str(m) for m in ps['rebalance_months'])} 月；本期在窗口：{'是' if ps.get('rebalance_window') else '否'}"
     )
+    bs = S.batch_stats()
+    out.append(
+        f"- 批次跟踪：进行中批次 {bs['active_count']} 条（待执行 {bs['pending_count']} / 进行中 {bs['running_count']}，"
+        f"已完成 {bs['done_count']}）；累计已执行金额 {bs['executed_amount']:,.2f} 元"
+    )
     alerts = P.health_alerts(ps)
     if alerts:
         for a in alerts:
@@ -108,7 +113,8 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
                 r.get("premium_grade") or "—", _fmt(r.get("rsi6"), 1),
                 r.get("anchor_name") or "—", r.get("anchor_value") or "—", r.get("anchor_judge") or "—",
                 _fmt(r.get("fund_scale"), 1), _fmt(r.get("avg_amount_20d"), 2), _fmt(r.get("tracking_error"), 3),
-                r.get("quality_grade") or "数据缺失", _fmt(r.get("fee_rate"), 2),
+                _fmt(r.get("tracking_difference"), 3),
+                r.get("quality_grade") or "数据缺失", _fmt(r.get("fee_rate"), 2), r.get("fee_tip") or "—",
                 r.get("status_tag") or "数据缺失",
                 "、".join(r.get("tags") or []) or "—",
             ])
@@ -116,7 +122,7 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             pd.DataFrame(rows),
             ["代码", "名称", "类型", "当前权重", "目标权重", "盈亏%", "偏离(pp)", "PE", "PE分位", "股息率", "溢价率",
              "溢价档位", "RSI6", "替代锚名称", "替代锚数值", "替代锚判断", "规模(亿)", "20日均成交额(亿)", "跟踪误差%",
-             "质量评级", "费率%", "状态", "附加标签"],
+             "跟踪差异%", "质量评级", "费率%", "费率提示", "状态", "附加标签"],
         ))
         out.append(
             f"\n> RSI6（{RC.RSI['period']}日）仅作辅助止盈提示：>{RC.RSI['warn']:.0f} 标黄、>{RC.RSI['alert']:.0f} 标红，不自动生成卖出指令；"
@@ -137,13 +143,31 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
                 if sh:
                     tail += f"（约 {int(sh)} 份）"
             out.append(f"- **[{s.get('priority')}] {s.get('code')} {s.get('name')} — {s.get('action')}**  ")
-            out.append(f"  理由：{s.get('reason')}{tail}")
+            out.append(f"  理由：{s.get('reason')}{tail}  ")
+            out.append(f"  批次：{S.batch_status_text(s)}")
         out.append("")
 
     out.append("## 5. 数据缺失与异常说明\n")
-    missing = []
+    missing = [
+        "- 跟踪差异口径：跟踪差异=年化日均收益差，负值代表跑输指数"
+        "（mean(ETF日收益率 − 指数日收益率) × 250）；代理指数（561380/399006）不计，数据不足标「数据缺失」"
+    ]
+    high_fee_rows = [
+        r for r in diag.to_dict("records")
+        if r.get("fee_rate") is not None and not pd.isna(r.get("fee_rate"))
+        and float(r.get("fee_rate")) >= RC.FEE_DRAG["warn_fee"]
+    ]
+    if high_fee_rows:
+        fee_txt = "、".join(
+            f"{r.get('code')} {r.get('name')} {float(r.get('fee_rate')):.2f}%" for r in high_fee_rows
+        )
+        missing.append(
+            f"- 高费率品种（年费率 ≥{RC.FEE_DRAG['warn_fee']:.2f}%，持有{RC.FEE_DRAG['years']}年相对"
+            f"{RC.FEE_DRAG['base_fee']:.2f}%基准损耗更大）：{fee_txt}"
+        )
     anchor_rows = [r for r in diag.to_dict("records") if r.get("anchor_name")]
     if anchor_rows:
+        missing.append("")
         missing.append("**替代锚配置状态**")
         for r in anchor_rows:
             state = r.get("anchor_state") or "降级"
@@ -158,6 +182,16 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             missing.append(f"- {r.get('code')} {r.get('name')}：{r.get('notes')}")
     for w in warnings:
         missing.append(f"- 数据源告警：{w}")
+    sat_raw = S.get_config("satellite_rotation")
+    sat = None
+    if sat_raw:
+        try:
+            sat = json.loads(sat_raw) if isinstance(sat_raw, str) else sat_raw
+        except Exception:
+            sat = None
+    if sat and sat.get("missing_notes"):
+        for m in sat.get("missing_notes") or []:
+            missing.append(f"- 卫星池数据缺失：{m}")
     out.append("\n".join(missing) if missing else "- 无")
     out.append("")
 
@@ -188,6 +222,66 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
              "下一买入价", "下一卖出价", "每份份数", "每份金额", "说明"],
         ))
         out.append("")
+    out.append("## 7. 卫星轮动参考（月度调仓）\n")
+    if not sat or not sat.get("enabled"):
+        out.append("- 未启用卫星轮动（未配置卫星池或卫星池无持仓/无候选）")
+    else:
+        out.append(f"- 提示：{sat.get('monthly_note') or '本月卫星轮动参考（月度调仓，非日频信号）'}；P7 独立于核心仓 P0–P6，不混入 §4")
+        out.append(
+            f"- 卫星总仓：{sat.get('total_weight_pct', 0.0):.1f}% / 上限 {sat.get('total_limit_pct', 0.0):.0f}%；"
+            f"单行业上限 {sat.get('single_industry_limit_pct', 0.0):.0f}%"
+        )
+        ind_rows = sat.get("industry_exposure") or []
+        if ind_rows:
+            out.append(
+                "- 单行业占比：" + "、".join(
+                    f"{x.get('industry')} {x.get('weight_pct', 0.0):.1f}%"
+                    + ("（超限）" if x.get("over") else "")
+                    for x in ind_rows
+                )
+            )
+        else:
+            out.append("- 单行业占比：无卫星持仓")
+        sigs7 = sat.get("signals") or []
+        out.append("")
+        out.append("**本月候选 / 调出清单**")
+        if not sigs7:
+            out.append("- 无候选 / 无调出")
+        else:
+            for s in sigs7:
+                amt = s.get("suggested_amount")
+                sh = s.get("suggested_shares")
+                tail = ""
+                if amt:
+                    tail = f"；建议金额 {amt:,.0f} 元"
+                    if sh:
+                        tail += f"（约 {int(sh)} 份）"
+                out.append(f"- **[P7] {s.get('code')} {s.get('name')} — {s.get('action')}**  ")
+                out.append(f"  理由：{s.get('reason')}{tail}")
+        rows7 = sat.get("rows") or []
+        if rows7:
+            out.append("")
+            out.append("**卫星池评估明细**")
+            t_rows = []
+            for r in rows7:
+                cond = r.get("entry_conditions") or {}
+                cond_txt = "、".join(f"{k}{'✓' if v else '✗'}" for k, v in cond.items())
+                exit_txt = "；".join(r.get("exit_reasons") or []) or "—"
+                t_rows.append([
+                    r.get("code"), r.get("name"), r.get("industry"), "是" if r.get("held") else "否",
+                    _fmt(r.get("weight_pct"), 1, "%"), _fmt(r.get("pe_pct"), 1, "%"), _fmt(r.get("avg_amount_20d"), 2),
+                    _fmt(r.get("ret_20d"), 2, "%"), _fmt(r.get("excess_60d"), 2), r.get("rank_ret20") or "—",
+                    f"{r.get('entry_count', 0)}/3（{cond_txt}）", exit_txt,
+                ])
+            out.append(_table(
+                pd.DataFrame(t_rows),
+                ["代码", "名称", "行业", "持仓", "权重", "PE分位", "20日均成交额(亿)", "20日涨幅",
+                 "60日超额(pp)", "20日排名", "入场条件", "出场触发"],
+            ))
+        if sat.get("missing_notes"):
+            out.append("")
+            out.append("> 卫星池数据缺失：" + "；".join(sat.get("missing_notes")))
+    out.append("")
     out.append("> 本报告由本地规则引擎生成，仅作为个人决策脚手架，不构成投资建议。")
     return "\n".join(out)
 

@@ -13,6 +13,7 @@ import streamlit as st
 
 from etf_monitor import config as C
 from etf_monitor import grid as G
+from etf_monitor import metrics as M
 from etf_monitor import portfolio as P
 from etf_monitor import report as RP
 from etf_monitor import rules_config as RC
@@ -118,11 +119,15 @@ def _explain(row: dict) -> str:
         )
     lines.append(
         f"- ETF 质量：规模 {_fmt_num(row.get('fund_scale'), 1, '亿')}｜20日均成交额 {_fmt_num(row.get('avg_amount_20d'), 2, '亿')}｜"
-        f"跟踪误差 {_fmt_num(row.get('tracking_error'), 3, '%')}｜评级「{row.get('quality_grade') or '数据缺失'}」"
+        f"跟踪误差 {_fmt_num(row.get('tracking_error'), 3, '%')}｜跟踪差异 {_fmt_num(row.get('tracking_difference'), 3, '%')}"
+        f"（年化日均收益差，负值代表跑输指数）｜评级「{row.get('quality_grade') or '数据缺失'}」"
         + (f"（{row.get('quality_note')}）" if row.get("quality_note") else "")
     )
     if row.get("fee_rate") is not None and not pd.isna(row.get("fee_rate")):
-        lines.append(f"- 综合费率（管理费+托管费）：{float(row.get('fee_rate')):.2f}%")
+        fee_line = f"- 综合费率（管理费+托管费）：{float(row.get('fee_rate')):.2f}%"
+        if row.get("fee_tip"):
+            fee_line += f"；{row.get('fee_tip')}"
+        lines.append(fee_line)
     if row.get("stop_loss"):
         lines.append(
             f"- 止损规则：浮亏 {_fmt_num(row.get('pnl_pct'), 1, '%')}（≤{RC.STOP_LOSS['loss_pct']:.0f}%）且当前权重 "
@@ -187,6 +192,7 @@ for r in inst.to_dict("records"):
         "股息率覆盖%": override,
         "网格上沿%": g_up,
         "网格下沿%": g_down,
+        "池类型": str(r.get("pool_type") or "core"),
         "持仓份数": shares,
         "成本价": cost,
         "现价": price,
@@ -219,6 +225,10 @@ with st.form("cfg_form"):
             "网格下沿%": st.column_config.NumberColumn(
                 "网格下沿%", min_value=0.0, max_value=50.0, step=0.5, format="%.1f",
                 help="可选：单只网格基准价下方百分比，0=继承全局（±20%）；红利/中证500 等可设 5%",
+            ),
+            "池类型": st.column_config.SelectboxColumn(
+                "池类型", options=list(RC.POOL_TYPES), width="small",
+                help="core 核心 / satellite 卫星（进入 P7 卫星轮动） / cash 现金 / excluded 排除",
             ),
             "持仓份数": st.column_config.NumberColumn("持仓份数", min_value=0.0, step=100.0, format="%.0f"),
             "成本价": st.column_config.NumberColumn("成本价", min_value=0.0, step=0.001, format="%.3f"),
@@ -254,6 +264,7 @@ if save_clicked:
             "dividend_yield_override": override,
             "grid_up_pct": g_up,
             "grid_down_pct": g_down,
+            "pool_type": r.get("池类型") or "core",
         })
         hold_rows.append({"code": code, "shares": float(r["持仓份数"] or 0.0), "cost_price": float(r["成本价"] or 0.0)})
     old = S.load_instruments().set_index("code")
@@ -387,20 +398,16 @@ with left:
         "code", "name", "type_label", "price", "market_value", "pnl_pct", "current_weight", "target_weight", "deviation",
         "pe", "pe_pct", "dividend_yield", "erp", "erp_pct", "max_drawdown_250d", "rsi6",
         "corr_60d", "corr_250d", "premium_rate", "premium_grade", "anchor_name", "anchor_value", "anchor_judge",
-        "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "fee_rate",
+        "fund_scale", "avg_amount_20d", "tracking_error", "tracking_difference",
+        "quality_grade", "fee_rate", "fee_tip",
         "status_tag", "tags_str", "data_date",
     ]
 
     def _rsi_style(v):
-        try:
-            if v is None or pd.isna(v):
-                return ""
-            v = float(v)
-        except Exception:
-            return ""
-        if v > RC.RSI["alert"]:
+        z = M.rsi_zone(v)
+        if z == "red":
             return "background-color: #f8d7da; color: #842029; font-weight: 700"
-        if v > RC.RSI["warn"]:
+        if z == "yellow":
             return "background-color: #fff3cd; color: #664d03; font-weight: 700"
         return ""
 
@@ -441,8 +448,12 @@ with left:
             "fund_scale": st.column_config.NumberColumn("规模(亿)", format="%.1f"),
             "avg_amount_20d": st.column_config.NumberColumn("20日均成交额(亿)", format="%.2f"),
             "tracking_error": st.column_config.NumberColumn("跟踪误差%", format="%.3f"),
+            "tracking_difference": st.column_config.NumberColumn(
+                "跟踪差异%", format="%.3f", help="年化日均收益差 = mean(ETF日收益率 − 指数日收益率) × 250，负值代表跑输指数"
+            ),
             "quality_grade": st.column_config.TextColumn("质量评级", width="small"),
             "fee_rate": st.column_config.NumberColumn("综合费率%", format="%.2f"),
+            "fee_tip": st.column_config.TextColumn("费率提示", width="medium"),
             "status_tag": st.column_config.TextColumn("状态", width="small"),
             "tags_str": st.column_config.TextColumn("附加标签", width="small"),
             "data_date": st.column_config.TextColumn("数据日期", width="small"),
@@ -501,6 +512,151 @@ with st.expander(f"网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC
         st.info("暂无可生成网格的标的（缺最新价）。")
     else:
         st.dataframe(grid_df, hide_index=True, width="stretch")
+
+# ---------------------------------------------------------------------------
+# 批次跟踪（R-63：分批执行批次记录）
+# ---------------------------------------------------------------------------
+with st.expander("批次跟踪（分批执行记录）", expanded=False):
+    batches = S.list_batches()
+    if batches.empty:
+        st.info("暂无批次记录：刷新数据后按行动清单自动生成，也可在下方手工新增（如换仓记录）。")
+    else:
+        show_b = batches[[
+            "id", "code", "name", "action_type", "plan_batches", "batch_amount",
+            "executed_batches", "executed_amount", "remaining_batches", "status",
+            "last_exec_date", "last_exec_price", "note",
+        ]].copy()
+        show_b.columns = [
+            "ID", "代码", "名称", "动作类型", "计划批数", "每批金额", "已执行批数", "已执行金额",
+            "剩余批数", "状态", "最近执行日", "最近执行价", "备注",
+        ]
+        st.dataframe(show_b, hide_index=True, width="stretch")
+
+    b1, b2, b3 = st.columns([1.4, 1.0, 1.0])
+    with b1:
+        open_df = batches[batches["status"].isin(list(S.BATCH_ACTIVE_STATUSES))] if not batches.empty else batches
+        if not open_df.empty:
+            opts = {
+                int(r["id"]): f"#{int(r['id'])} {r['code']} {r['name']} · {r['action_type']}（{int(r['executed_batches'] or 0)}/{int(r['plan_batches'] or 0)}）"
+                for r in open_df.to_dict("records")
+            }
+            bid = st.selectbox("选择批次", list(opts.keys()), format_func=lambda x: opts[x], key="batch_pick")
+            sel = open_df[open_df["id"] == bid].iloc[0]
+            default_price = price_map.get(str(sel["code"])) or sel.get("last_exec_price") or 0.0
+            exec_price = st.number_input(
+                "本次执行价（可选）", min_value=0.0, value=float(default_price or 0.0),
+                step=0.001, format="%.3f", key="batch_exec_price",
+            )
+            if st.button("标记本批已执行", key="batch_mark"):
+                S.mark_batch_executed(bid, price=exec_price if exec_price > 0 else None)
+                st.success(f"批次 #{bid} 已标记执行 1 批")
+                st.rerun()
+            if st.button("取消批次", key="batch_cancel"):
+                S.cancel_batch(bid)
+                st.success(f"批次 #{bid} 已取消")
+                st.rerun()
+        else:
+            st.caption("没有待执行/进行中的批次。")
+    with b2:
+        with st.form("batch_add_form"):
+            st.markdown("**新增批次**")
+            new_code = st.text_input("代码", value="", max_chars=6, key="batch_new_code")
+            new_name = st.text_input("名称", value="", key="batch_new_name")
+            new_type = st.selectbox(
+                "动作类型", ["QDII分批", "P2补仓", "P3减仓", "P5止盈", "P0清仓", "P1合并", "手工换仓"],
+                key="batch_new_type",
+            )
+            new_plan = st.number_input("计划批数", min_value=1, max_value=20, value=3, step=1, key="batch_new_plan")
+            new_amt = st.number_input("每批金额(元)", min_value=0.0, value=0.0, step=100.0, key="batch_new_amt")
+            new_note = st.text_input("备注", value="", key="batch_new_note")
+            add_ok = st.form_submit_button("新增批次")
+        if add_ok:
+            digits = "".join(ch for ch in new_code if ch.isdigit())
+            if len(digits) != 6:
+                st.error("请输入 6 位代码")
+            else:
+                S.create_batch(digits, new_name or digits, new_type, int(new_plan),
+                               float(new_amt) if new_amt > 0 else None, new_note)
+                st.success("已新增批次")
+                st.rerun()
+    with b3:
+        st.caption(
+            "说明：刷新数据时按行动清单自动建批次（同标的同动作类型不重复建）；"
+            "QDII 分批默认 3 批、每批 ≤ 计划金额 1/3；标记执行后自动重算剩余批数与状态（待执行→进行中→已完成）。"
+        )
+
+# ---------------------------------------------------------------------------
+# 卫星轮动参考（独立 P7 分支，月度调仓；不覆盖核心仓 P0–P6）
+# ---------------------------------------------------------------------------
+with st.expander("卫星轮动（月度调仓参考 · P7）", expanded=False):
+    st.caption(
+        f"定位：小仓位、强规则、慢频率。卫星总仓 ≤{RC.SATELLITE_ROTATION['max_satellite_weight_pct']:.0f}%、"
+        f"单行业 ≤{RC.SATELLITE_ROTATION['max_single_industry_pct']:.0f}%；"
+        f"入场至少满足 {RC.SATELLITE_ROTATION['entry_min_conditions']} 条（估值分位<{RC.SATELLITE_ROTATION['pe_pct_entry']:.0f}% / "
+        f"20日均成交额≥{RC.SATELLITE_ROTATION['liquidity_min_amount_yi']:.1f}亿 / 60日超额>0或20日涨幅前{int(RC.SATELLITE_ROTATION['top_n_trend'])}）；"
+        f"出场：估值分位>{RC.SATELLITE_ROTATION['pe_pct_exit']:.0f}%、跌破20日均线或20日涨幅≤{RC.SATELLITE_ROTATION['ret20_exit_pct']:.0f}%、浮盈>{RC.SATELLITE_ROTATION['exit_profit_pct']:.0f}%止盈半仓。"
+    )
+    cur_pool = S.get_config("satellite_pool", None)
+    if not isinstance(cur_pool, list):
+        cur_pool = [p["code"] for p in RC.SATELLITE_POOL]
+    with st.form("sat_pool_form"):
+        pool_txt = st.text_input(
+            "卫星池代码（逗号分隔，8~12 只行业 ETF；保存后点「刷新数据」重算）",
+            value=",".join(str(c) for c in cur_pool),
+            key="sat_pool_text",
+        )
+        sat_save = st.form_submit_button("保存卫星池")
+    if sat_save:
+        new_pool = parse_codes(pool_txt)
+        S.set_config("satellite_pool", new_pool)
+        st.success(f"卫星池已保存（{len(new_pool)} 只），请点击「刷新数据」重新生成卫星轮动参考。")
+    sat_raw_app = S.get_config("satellite_rotation")
+    sat_app = None
+    if sat_raw_app:
+        try:
+            sat_app = json.loads(sat_raw_app) if isinstance(sat_raw_app, str) else sat_raw_app
+        except Exception:
+            sat_app = None
+    if not sat_app or not sat_app.get("enabled"):
+        st.info("未启用卫星轮动或卫星池无候选：请先配置卫星池 / 将持仓池类型标为 satellite，然后刷新数据。")
+    else:
+        sc1, sc2, sc3 = st.columns(3)
+        sc1.metric("卫星总仓", f"{sat_app.get('total_weight_pct', 0.0):.1f}% / {sat_app.get('total_limit_pct', 0.0):.0f}%")
+        sc2.metric("单行业上限", f"{sat_app.get('single_industry_limit_pct', 0.0):.0f}%")
+        sc3.metric("本月 P7 信号", f"{len(sat_app.get('signals') or [])} 条")
+        st.caption(f"{sat_app.get('monthly_note') or '本月卫星轮动参考（月度调仓，非日频信号）'}；P7 不混入核心仓 §4 行动清单。")
+        if sat_app.get("industry_exposure"):
+            st.markdown(
+                "**单行业占比**：" + "、".join(
+                    f"{x.get('industry')} {x.get('weight_pct', 0.0):.1f}%"
+                    + ("（超限）" if x.get("over") else "")
+                    for x in sat_app.get("industry_exposure") or []
+                )
+            )
+        sigs7 = sat_app.get("signals") or []
+        if not sigs7:
+            st.caption("本月无候选 / 无调出。")
+        for s in sigs7:
+            st.markdown(f"**P7 · {s.get('code')} {s.get('name')} — {s.get('action')}**")
+            st.write(s.get("reason") or "")
+            if s.get("suggested_amount"):
+                extra = f"建议金额约 {s.get('suggested_amount'):,.0f} 元"
+                if s.get("suggested_shares"):
+                    extra += f"（约 {int(s.get('suggested_shares'))} 份）"
+                st.caption(extra)
+        rows7 = sat_app.get("rows") or []
+        if rows7:
+            df7 = pd.DataFrame([{
+                "代码": r.get("code"), "名称": r.get("name"), "行业": r.get("industry"),
+                "持仓": "是" if r.get("held") else "否", "权重%": r.get("weight_pct"),
+                "PE分位%": r.get("pe_pct"), "20日均成交额(亿)": r.get("avg_amount_20d"),
+                "20日涨幅%": r.get("ret_20d"), "60日超额(pp)": r.get("excess_60d"),
+                "20日排名": r.get("rank_ret20"), "入场条件数": r.get("entry_count"),
+                "出场触发": "；".join(r.get("exit_reasons") or []) or "—",
+            } for r in rows7])
+            st.dataframe(df7, hide_index=True, width="stretch")
+        if sat_app.get("missing_notes"):
+            st.warning("卫星池数据缺失：" + "；".join(sat_app.get("missing_notes") or []))
 
 # ---------------------------------------------------------------------------
 # 日报导出 + 历史对比

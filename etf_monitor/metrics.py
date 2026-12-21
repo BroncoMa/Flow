@@ -130,6 +130,25 @@ def calc_tracking_error(etf_growth: pd.Series | None, index_close: pd.Series | N
     return round(float(te), 3)
 
 
+def calc_tracking_difference(etf_growth: pd.Series | None, index_close: pd.Series | None,
+                             window: int = 250) -> float | None:
+    """年化跟踪差异（%）= mean(ETF 日收益率 − 指数日收益率) × 250 × 100。
+
+    与跟踪误差（std 口径）互补：负值代表 ETF 跑输指数。以近 window 个共同交易日计算；
+    数据不足返回 None（报告标「数据缺失」）。
+    """
+    if etf_growth is None or index_close is None:
+        return None
+    idx = index_close.sort_index().pct_change()
+    df = pd.concat([etf_growth.rename("etf"), idx.rename("idx")], axis=1).dropna().iloc[-window:]
+    if len(df) < 20:
+        return None
+    td = (df["etf"] - df["idx"]).mean() * 250.0 * 100.0
+    if math.isnan(td):
+        return None
+    return round(float(td), 3)
+
+
 def calc_premium(price: float | None, nav: float | None) -> float | None:
     """溢价率 = (市价 − 单位净值) / 单位净值。溢价为正、折价为负。"""
     try:
@@ -155,6 +174,65 @@ def rsi(close: pd.Series | None, period: int = 6) -> float | None:
     if au + ad == 0:
         return 50.0
     return round(float(100.0 * au / (au + ad)), 2)
+
+
+def rsi_zone(value: float | None) -> str | None:
+    """RSI 分区（辅助止盈提示，不生成卖出指令）：>alert -> 'red'（标红），>warn -> 'yellow'（标黄）。"""
+    from . import rules_config as RC
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+        v = float(value)
+    except Exception:
+        return None
+    if v > RC.RSI["alert"]:
+        return "red"
+    if v > RC.RSI["warn"]:
+        return "yellow"
+    return None
+
+
+def period_return(close: pd.Series | None, days: int = 20) -> float | None:
+    """近 days 个交易日涨跌幅（%）。数据不足返回 None。"""
+    if close is None:
+        return None
+    c = pd.to_numeric(close, errors="coerce").dropna().astype(float)
+    if len(c) < days + 1:
+        return None
+    base = float(c.iloc[-days - 1])
+    if base == 0:
+        return None
+    return round((float(c.iloc[-1]) / base - 1.0) * 100.0, 2)
+
+
+def ma_position(close: pd.Series | None, window: int = 20) -> bool | None:
+    """收盘价是否在近 window 日均线之上；数据不足返回 None。"""
+    if close is None:
+        return None
+    c = pd.to_numeric(close, errors="coerce").dropna().astype(float)
+    if len(c) < window:
+        return None
+    ma = float(c.iloc[-window:].mean())
+    return bool(float(c.iloc[-1]) >= ma)
+
+
+def relative_excess(close: pd.Series | None, bench_close: pd.Series | None,
+                    days: int = 60) -> float | None:
+    """近 days 个交易日相对基准的超额收益（百分点，ETF 涨幅 − 基准涨幅）。"""
+    if close is None or bench_close is None:
+        return None
+    a = pd.to_numeric(close, errors="coerce").dropna().sort_index()
+    b = pd.to_numeric(bench_close, errors="coerce").dropna().sort_index()
+    df = pd.concat([a.rename("a"), b.rename("b")], axis=1).dropna()
+    if len(df) < days + 1:
+        return None
+    a0, a1 = float(df["a"].iloc[-days - 1]), float(df["a"].iloc[-1])
+    b0, b1 = float(df["b"].iloc[-days - 1]), float(df["b"].iloc[-1])
+    if a0 == 0 or b0 == 0:
+        return None
+    return round(((a1 / a0 - 1.0) - (b1 / b0 - 1.0)) * 100.0, 2)
 
 
 def pct_change(new: float | None, old: float | None) -> float | None:

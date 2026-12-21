@@ -17,7 +17,13 @@ C:\Users\machengguang\AppData\Local\Programs\Python\Python310\python.exe -m stre
 # 浏览器访问 http://localhost:8501
 ```
 
-依赖见 `requirements.txt`（streamlit / akshare / pandas / numpy / pyarrow / requests）。
+依赖见 `requirements.txt`（streamlit / akshare / pandas / numpy / pyarrow / requests）；测试依赖见 `requirements-dev.txt`（pytest / pytest-cov）。
+
+自动化测试（固定样例 fixture，不依赖外网、不修改生产库）：
+
+```powershell
+python -m pytest tests/ -q
+```
 
 首次使用：在页面「标的配置表」填写 **类型（核心/卫星/淘汰）、目标权重%、持仓份数、成本价**（513920 可另填「股息率覆盖%」）→ 点「保存配置」→ 点「刷新数据」（首次约 1~3 分钟，之后走缓存更快）。
 
@@ -29,6 +35,7 @@ Streamlint/
 ├── 启动界面.bat               # 一键启动脚本
 ├── ETF_SKILL.md              # 参考知识库（只读，规则来源之一）
 ├── requirements.txt
+├── requirements-dev.txt      # pytest / pytest-cov
 ├── etf_monitor/
 │   ├── config.py             # 路径、默认标的池、指数映射、诊断表字段顺序
 │   ├── rules_config.py       # ★ 规则配置总表（阈值、溢价分级、再平衡、质量门槛、替代锚、市场状态、RSI、网格）
@@ -42,9 +49,13 @@ Streamlint/
 │   ├── portfolio.py          # 组合体检指标与告警
 │   ├── pipeline.py           # 刷新流水线：拉数 → 算指标 → 打标签 → 出清单 → 落库
 │   ├── report.py             # Markdown 日报（§1–§6）
-│   └── storage.py            # SQLite（配置/持仓/快照/信号）+ Parquet 缓存
+│   └── storage.py            # SQLite（配置/持仓/快照/信号/执行批次）+ Parquet 缓存
+├── tests/                    # pytest 自动化测试（固定 fixture，不连外网）
+│   ├── conftest.py           # 13 只持仓快照 + 简化行情/估值 fixture + 临时库
+│   └── test_rules.py / test_anchors.py / test_premium.py / test_portfolio.py
+│       test_market_state.py / test_grid.py / test_batches.py
 └── data/
-    ├── etf_monitor.db        # SQLite：instruments / holdings / snapshots / signals / config
+    ├── etf_monitor.db        # SQLite：instruments / holdings / snapshots / signals / execution_batches / config
     ├── cache/                # Parquet 行情与估值缓存
     └── exports/              # Markdown 日报
 ```
@@ -143,8 +154,9 @@ Streamlint/
 |---|---|---|---|
 | R-60 | 一键启动入口（同 Flow 项目风格） | [x] | `启动界面.bat`：绝对路径 python → 启动 Streamlit 8501 → 延迟开浏览器；失败暂停提示 |
 | R-61 | 项目迁移到 `D:\00_Individual\Streamlint` | [x] | 相对路径解析（`BASE_DIR`、`%~dp0`），无硬编码旧路径；旧目录已删除 |
-| R-62 | 自动化测试套件 | [ ] | 目前仅临时脚本 + Streamlit AppTest 冒烟验证，未入库 pytest |
-| R-63 | 分批执行批次状态跟踪（已执行第几批） | [ ] | 当前只限制单批金额 ≤ 计划 1/3，无成交记录跟踪 |
+| R-62 | 自动化测试套件 | [x] | `tests/`（25 用例，pytest 全部通过）：固定 13 只持仓快照 fixture，覆盖 P0–P6、角色保护、溢价五档/三档、替代锚降级、目标权重再平衡、网格排除、RSI、批次流转、市场状态；`requirements-dev.txt`；不依赖外网、不修改生产库 |
+| R-63 | 分批执行批次状态跟踪（已执行第几批） | [x] | `storage.py::execution_batches` + `sync_batches`/`mark_batch_executed`/`cancel_batch`/`batch_status_text`/`batch_stats`；`rules.py` QDII P2 计划字段；`report.py §2/§4` 批次行；`app.py`「批次跟踪」折叠区（标记已执行/取消/新增）；旧库自动建表 |
+| R-73 | 卫星轮动参考（独立 P7 分支：小仓位/强规则/慢频率，月度调仓） | [x] | `rules_config.py::SATELLITE_ROTATION/SATELLITE_POOL`、`satellite.py::evaluate`、`pipeline.py`（候选轻量取数 + 结果存 config）、`report.py §7`、`app.py`「卫星轮动」折叠区、`storage.py`（`pool_type` 字段与种子）；卫星总仓 ≤15%、单行业 ≤5%，入场≥2条（估值+成交额+趋势确认），出场估值>70%/跌破MA20或20日涨幅≤-5%/浮盈>20%止盈半仓；P7 不混入 §4 |
 
 ---
 
@@ -209,6 +221,32 @@ Streamlint/
 
 - `loss_pct=-20.0`（浮动盈亏 ≤ −20%）且 `weight_max=3.0`（当前权重 < 3%）→ 自动并入淘汰池（P0 清仓），不占用 P2 补仓
 
+### 3.10 分批执行批次跟踪（`execution_batches`）
+
+- 表字段：`id / code / name / action_type / plan_batches / batch_amount / executed_batches / executed_amount / last_exec_date / last_exec_price / remaining_batches / status / note`
+- 状态流转：`待执行` →（标记执行）→ `进行中` →（executed=plan）→ `已完成`；`已取消` 终止
+- 写入规则：`pipeline.run_refresh` 落库信号后调用 `storage.sync_batches`（幂等，按 code+action_type 去重）：
+  - QDII 分批买入：`plan_batches=3`、`batch_amount=计划金额/3`（单批 ≤1/3，不足 1 手不买）
+  - P0 清仓 / P1 合并 / P3 减仓 / P5 止盈：`plan_batches=1` 自动建记录
+- 报告：§4 每条建议附「批次：已执行 x/n 批，剩余 y 批（状态）」，无记录显示「待执行」；§2 输出进行中批次数与累计已执行金额
+- 页面：`app.py`「批次跟踪（分批执行记录）」折叠区，可标记本批已执行（写入 executed+1、last_exec_date/price、executed_amount，重算 remaining/status）、取消批次、新增手工批次（如自由现金→央企40 换仓）
+
+### 3.11 跟踪差异 / 费率损耗 / 流动性提示 / QDII 净值滞后（补漏细节）
+
+- **跟踪差异**（`metrics.calc_tracking_difference`）：`mean(ETF日收益率 − 指数日收益率) × 250 × 100`（年化日均收益差，%），负值代表跑输指数；与跟踪误差（std 口径）互补，质量评级逻辑不变；代理指数（561380/399006）不计，数据不足标「数据缺失」
+- **费率长期损耗**（`FEE_DRAG`、`quality.fee_drag_note`）：`base_fee=0.15%`、`years=10`、`warn_fee=0.50%`；损耗% = `[(1-base/100)^years − (1-fee/100)^years] × 100`；fee ≥0.50% 时诊断表「费率提示」列输出（如 0.60% → 持有10年相对0.15%基准多损耗约4.4%），≤0.25% 不提示；§5 汇总高费率品种
+- **流动性拆分提示**（`LIQUIDITY_TIP`、`rules.liquidity_tip`）：20日均成交额 <0.2亿 →「该ETF日均成交额偏低（X.XX亿），建议拆分多日交易」；0.2~0.5亿 →「日均成交额 X.XX亿，建议分2~3日执行」；仅带金额建议的行动清单条目追加，不改变优先级与理由口径
+- **QDII 净值滞后备注**：`is_qdii` 且 `nav_date < 行情日` 时，§5 自动追加「QDII净值滞后一个交易日（净值日），溢价率X%基于滞后净值，实际溢价可能偏高/偏低，仅作方向性参考；需结合场内实时买一/卖一判断」，不改变溢价档位与 P4 结论
+
+### 3.12 卫星轮动参考（`SATELLITE_ROTATION`、`satellite.py`，独立 P7）
+
+- 定位：小仓位、强规则、慢频率的卫星子策略（月度调仓），不覆盖核心仓 P0–P6，不引入纯动量追涨
+- 候选池 = `satellite_pool` 中未持仓 + 当前持仓中 `pool_type=satellite` 的标的（`pool_type`: core / satellite / cash / excluded）
+- 入场（至少满足 2 条）：a) PE/PB 历史分位 <30%；b) 20日均成交额 ≥0.2亿；c) 近60日相对沪深300超额>0 或 20日涨幅排名前3（二选一）
+- 出场（任一触发）：a) 估值分位 >70% → 止盈；b) 跌破20日均线 或 20日涨幅 ≤-5% → 止损；c) 浮盈 >20% → 止盈半仓（与核心 P5 一致）；单品种浮亏 ≤-8% 也触发止损
+- 仓位约束：卫星总仓 ≤15%、单行业 ≤5%；按条件数/20日排名/超额排序分配剩余预算，超限输出「暂缓入场」/「减至上限」，不新增买入；不参与核心仓偏离>5pp 再平衡
+- 输出：P7（每只卫星标的最多一条），报告 §7「卫星轮动参考」单列，不混入 §4；诊断表附加标签「卫星池」；卫星池 PE 分位/成交额缺失在 §5 标注「数据缺失，不据此推断」
+
 ---
 
 ## 4. 诊断表字段字典
@@ -227,8 +265,8 @@ Streamlint/
 | dup_code / dup_corr | 重复配置对手方与相关性（>0.9） | 持仓两两相关性 |
 | premium_rate / premium_grade | QDII 溢价率%、跨境三档（优选/观望/放弃） | 市价/净值；缺净值→缺失 |
 | anchor_name / anchor_value / anchor_judge / anchor_state / anchor_priority / anchor_action / anchor_reason | 替代锚名称/数值/判断/配置状态/触发优先级/行动/理由 | anchors.py；无则空 |
-| fund_scale / avg_amount_20d / tracking_error / quality_grade / quality_note | 规模(亿)、20日均成交额(亿)、年化跟踪误差%、质量评级、质量备注 | 同花顺份额×净值 / 日线成交额 / 净值增长 vs 指数 |
-| fee_rate | 综合费率%（管理费+托管费） | 同花顺基金信息；缺失为空 |
+| fund_scale / avg_amount_20d / tracking_error / tracking_difference / quality_grade / quality_note | 规模(亿)、20日均成交额(亿)、年化跟踪误差%、年化跟踪差异%、质量评级、质量备注 | 同花顺份额×净值 / 日线成交额 / 净值增长 vs 指数 |
+| fee_rate / fee_tip | 综合费率%（管理费+托管费）、费率长期损耗提示 | 同花顺基金信息；fee≥0.50% 时输出提示 |
 | stop_loss | 止损标记（1=亏损>20% 且权重<3%，自动并入淘汰池 P0） | 计算 |
 | grid_up_pct / grid_down_pct | 网格单只上沿%/下沿%覆盖（空=继承全局 ±20%） | 配置表可选填写 |
 | status_tag / tags | 状态标签、附加标签（溢价分级、重复配置） | rules.classify + 替代锚覆盖 |
@@ -271,9 +309,9 @@ Streamlint/
 - [ ] **513920 股息率** 需手工在配置表填「股息率覆盖%」才能启用替代锚规则
 - [ ] **规模**为季度披露份额×最新净值，非实时规模；同花顺接口偶发失败（走缓存）
 - [ ] **跟踪误差**为近似口径（净值日增长率 vs 指数），与基金公告口径可能有差异
-- [ ] **分批执行**无批次状态记录（只限单批 ≤1/3）
+- [x] **分批执行**批次状态跟踪（R-63，`execution_batches` + 页面折叠区）
 - [ ] **目标权重未设置时**只能出 P4/P6，无法出 P2/P3 再平衡建议
-- [ ] 自动化测试未入库（pytest + AppTest）
+- [x] 自动化测试入库（R-62，`tests/` 25 用例）
 - [ ] 北向资金/份额变动等辅助指标未做（属 7.4 资金流，已按要求忽略）
 
 ---
@@ -290,3 +328,6 @@ Streamlint/
 | 2026-12-21 | 市场状态（三势战法·上证指数）；跨境溢价三档（<8 优选/8–10 观望/≥10 放弃）；诊断表 RSI6 列（>80 黄/>90 红）；网格参考模块（±20%、10 份可配置） |
 | 2026-12-21 | PRD v0.2 增量：止损并入 P0（亏损>20% 且权重<3%，561380 触发）；P1 重复配置输出「留哪只/清哪只」（权重→估值→费率）；配置表新增网格 per-symbol 覆盖 grid_up_pct/grid_down_pct；诊断表新增「费率%」列 |
 | 2026-12-21 | PRD v0.3 增量：目标权重默认种子（首次初始化，现金目标 23%）；P1 保护名单+角色保护+盈利止盈优先（515070→P5 止盈减半，159915 不再清仓）；快照/行情日期口径对账；网格高单价排除（511130/511360）；159915/589000/513920 报告备注 |
+| 2026-12-21 | PRD v0.4 增量：R-63 分批执行批次跟踪（`execution_batches` 表、sync_batches 幂等建批次、§2/§4 批次状态、页面「批次跟踪」折叠区标记执行/取消/新增）；R-62 pytest 测试套件入库（`tests/` 25 用例、`requirements-dev.txt`、README 快速开始补 pytest 命令）；P3 目标权重 0% 输出「建议清仓（目标权重 0%）」 |
+| 2026-12-21 | 补漏细节：tracking_difference 年化日均收益差口径（诊断表「跟踪差异%」+ §5 备注）；费率长期损耗提示（FEE_DRAG，诊断表「费率提示」+ §5 高费率汇总）；流动性差 ETF 拆分多日提示（LIQUIDITY_TIP，行动清单带金额建议追加）；QDII 净值滞后谨慎备注（§5）；测试增至 28 用例 |
+| 2026-12-21 | 新增「卫星轮动参考」独立分支（R-73）：`pool_type` 配置字段与种子（515070 satellite / 561380 excluded / 511360 cash）、默认卫星池 10 只行业 ETF；`satellite.py` 输出 P7（入场≥2条、出场估值/均线/浮盈、总仓≤15%、单行业≤5%）；报告 §7 + 页面「卫星轮动」折叠区 + §5 卫星池缺失说明；测试增至 31 用例 |

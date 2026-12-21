@@ -8,3 +8,6 @@ data/cache/
 
 # 调试截图临时目录
 .screenshots/
+
+# pytest 缓存
+.pytest_cache/

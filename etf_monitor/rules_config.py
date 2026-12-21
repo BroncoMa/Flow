@@ -221,3 +221,72 @@ PROFIT_TAKE_PCT = 20.0              # 重复项浮盈 >20% -> P5 止盈减半（
 # 10) ETF 质量：新基金 TE 备注阈值（成立/数据窗口 < 2 年且 TE 不达标时提示参考意义有限）
 # ---------------------------------------------------------------------------
 NEW_FUND_YEARS = 2.0
+
+# ---------------------------------------------------------------------------
+# 11) 费率长期损耗提示（相对基准费率的复利拖累，见 quality.fee_drag_note）
+#     损耗% = [(1 - base_fee/100)^years - (1 - fee/100)^years] × 100
+#     例：fee=0.60%、base_fee=0.15%、years=10 -> 相对基准多损耗约 4.4%
+# ---------------------------------------------------------------------------
+FEE_DRAG = {
+    "base_fee": 0.15,       # 基准费率 %
+    "years": 10,            # 持有年限
+    "warn_fee": 0.50,       # 年费率 >= 此值触发提示（<=0.25% 不提示）
+}
+
+# ---------------------------------------------------------------------------
+# 12) 流动性差 ETF 拆分多日提示（行动清单带金额建议时追加）
+#     < low_amount_yi -> 流动性偏低，建议拆分多日交易
+#     < split_amount_yi -> 建议分 2~3 日执行
+# ---------------------------------------------------------------------------
+LIQUIDITY_TIP = {
+    "low_amount_yi": 0.2,     # 20日均成交额 <0.2亿 -> 流动性偏低
+    "split_amount_yi": 0.5,   # <0.5亿 -> 建议拆分多日
+}
+
+# ---------------------------------------------------------------------------
+# 13) 卫星轮动参考（独立 P7 分支：小仓位、强规则、慢频率；不覆盖核心仓 P0–P6）
+#     候选池 = satellite_pool 中未持仓 + 当前持仓中 pool_type=satellite 的标的
+#     入场至少满足 entry_min_conditions 条：估值分位<30% / 成交额≥0.2亿 / 趋势确认（超额>0 或 20日涨幅前3）
+#     出场任一触发：估值分位>70% 止盈 / 跌破20日均线或20日涨幅≤-5% 止损 / 浮盈>20% 止盈半仓
+# ---------------------------------------------------------------------------
+SATELLITE_ROTATION = {
+    "max_satellite_weight_pct": 15.0,   # 卫星总仓上限（占总资产）
+    "max_single_industry_pct": 5.0,     # 单行业上限
+    "rebalance_frequency": "monthly",   # 月度调仓
+    "entry_min_conditions": 2,          # 入场至少满足2条
+    "exit_profit_pct": 20.0,            # 浮盈>20%止盈半仓
+    "exit_loss_pct": -8.0,              # 单行业/单品种止损（可按需改 -5%~-8%）
+    "trend_lookback_days": 20,          # 趋势确认回看
+    "top_n_trend": 3,                   # 20日涨幅排名前3
+    "liquidity_min_amount_yi": 0.2,     # 20日均成交额≥0.2亿
+    "pe_pct_entry": 30.0,               # 估值入场分位
+    "pe_pct_exit": 70.0,                # 估值止盈分位
+    "ret20_exit_pct": -5.0,             # 20日涨幅≤-5% -> 止损
+    "excess_lookback_days": 60,         # 相对沪深300超额回看
+    "ma_window": 20,                    # 跌破20日均线
+}
+
+# 卫星池预设（8~12 只行业 ETF；用户可在页面增删，不临时追热点）
+SATELLITE_POOL = [
+    {"code": "159928", "name": "消费ETF", "industry": "消费"},
+    {"code": "512170", "name": "医疗ETF", "industry": "医疗"},
+    {"code": "512480", "name": "半导体ETF", "industry": "半导体"},
+    {"code": "512800", "name": "银行ETF", "industry": "银行"},
+    {"code": "515220", "name": "煤炭ETF", "industry": "能源"},
+    {"code": "159611", "name": "电力ETF", "industry": "公用事业"},
+    {"code": "512880", "name": "证券ETF", "industry": "证券"},
+    {"code": "512660", "name": "军工ETF", "industry": "军工"},
+    {"code": "515030", "name": "新能源车ETF", "industry": "新能源车"},
+    {"code": "515790", "name": "光伏ETF", "industry": "光伏"},
+]
+SATELLITE_POOL_META = {p["code"]: p for p in SATELLITE_POOL}
+SATELLITE_INDUSTRY = {p["code"]: p["industry"] for p in SATELLITE_POOL}
+SATELLITE_INDUSTRY["515070"] = "AI"
+
+# 配置表 pool_type 字段（core / satellite / cash / excluded）及首次种子
+POOL_TYPES = ("core", "satellite", "cash", "excluded")
+POOL_TYPE_SEED = {
+    "515070": "satellite",   # AI 可标卫星
+    "561380": "excluded",    # 电网已 P0 淘汰，不标 satellite
+    "511360": "cash",        # 短融为现金管理
+}

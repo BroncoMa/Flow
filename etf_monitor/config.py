@@ -53,6 +53,17 @@ INDEX_MAP = {
     "512890": "000922",
     "159326": "931994",
     "561380": "931994",
+    # 卫星池行业 ETF（映射仅用于估值分位；无数据源时自动缺失降级）
+    "159928": "000932",
+    "512170": "399989",
+    "512480": "990001",
+    "512800": "399986",
+    "515220": "399998",
+    "159611": "000993",
+    "512880": "399975",
+    "512660": "399967",
+    "515030": "399976",
+    "515790": "931151",
 }
 
 # 乐咕乐股指数 PE/PB（月度历史）支持的指数
@@ -118,8 +129,10 @@ DIAG_COLUMNS = [
     "pnl_amount", "pnl_pct",
     "anchor_name", "anchor_value", "anchor_judge", "anchor_state",
     "anchor_priority", "anchor_action", "anchor_reason",
-    "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "quality_note",
-    "fee_rate", "stop_loss", "grid_up_pct", "grid_down_pct",
+    "fund_scale", "avg_amount_20d", "tracking_error", "tracking_difference",
+    "quality_grade", "quality_note", "fee_rate", "fee_tip",
+    "stop_loss", "grid_up_pct", "grid_down_pct",
+    "ret_20d", "ret_60d", "excess_60d", "above_ma20", "pool_type",
     "status_tag", "tags", "data_date", "valuation_date", "notes",
     "is_dividend", "is_qdii", "is_bond", "is_commodity",
 ]
