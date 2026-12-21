@@ -91,10 +91,12 @@ PE_PCT_HIGH = 70.0       # >70% 偏高
 PE_PCT_EXTREME = 90.0    # >90% 高估
 DIV_YIELD_LOW = 5.0      # 股息率 >=5% 低估
 DIV_YIELD_HIGH = 4.0     # 股息率 <4% 偏高；4%~5% 合理
-# QDII 溢价分级（2% / 5% / 8%，见 rules_config.PREMIUM_TIERS）
+# QDII 溢价分级（2% / 5% / 8% / 10%，见 rules_config.PREMIUM_TIERS）
+# 跨境 ETF 三档：<8% 优选 / 8%~10% 观望 / >=10% 放弃
 PREMIUM_NOTICE = 2.0     # >2% 溢价关注
 PREMIUM_WARN = 5.0       # >5% 高溢价警告
-PREMIUM_STRONG = 8.0     # >8% 强溢价警告
+PREMIUM_STRONG = 8.0     # >=8% 观望（原 >8% 强溢价警告已被三档覆盖）
+PREMIUM_ABANDON = 10.0   # >=10% 放弃
 CORR_WARN = 0.9          # 相关性 >0.9 重复配置
 DEVIATION_WARN = RC.REBALANCE["deviation_pp"]   # 权重偏离 ±5pp 触发再平衡
 REBALANCE_QUARTER_MONTHS = RC.REBALANCE["quarter_months"]  # 季度再平衡检查窗口
@@ -110,11 +112,13 @@ DIAG_COLUMNS = [
     "market_value", "current_weight", "target_weight", "deviation",
     "pe", "pe_pct", "pe_window", "pb", "pb_pct", "pb_window",
     "dividend_yield", "erp", "erp_pct",
-    "max_drawdown_250d", "corr_60d", "corr_250d", "dup_code", "dup_corr", "premium_rate",
+    "max_drawdown_250d", "rsi6", "corr_60d", "corr_250d", "dup_code", "dup_corr",
+    "premium_rate", "premium_grade",
     "pnl_amount", "pnl_pct",
     "anchor_name", "anchor_value", "anchor_judge", "anchor_state",
     "anchor_priority", "anchor_action", "anchor_reason",
     "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "quality_note",
+    "fee_rate", "stop_loss", "grid_up_pct", "grid_down_pct",
     "status_tag", "tags", "data_date", "valuation_date", "notes",
     "is_dividend", "is_qdii", "is_bond", "is_commodity",
 ]

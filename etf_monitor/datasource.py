@@ -62,6 +62,17 @@ class DataSource:
         try:
             raw = _retry(lambda: ak.fund_etf_fund_daily_em(), "ETF 列表")
             df = self._parse_etf_list(raw)
+            # 净值兜底：部分 QDII 最新净值未披露（列为空），沿用上一次缓存中的净值与净值日期（保持原日期标注）
+            old = read_cache("etf_list")
+            if old is not None and not old.empty and "nav" in old.columns:
+                old_map = old.dropna(subset=["nav"]).drop_duplicates("code").set_index("code")
+                miss = df["nav"].isna()
+                if miss.any():
+                    for i in df.index[miss]:
+                        code = df.at[i, "code"]
+                        if code in old_map.index:
+                            df.at[i, "nav"] = old_map.at[code, "nav"]
+                            df.at[i, "nav_date"] = old_map.at[code, "nav_date"]
             df["fetched_at"] = datetime.now().isoformat(timespec="seconds")
             write_cache(df, "etf_list")
             return df
@@ -163,6 +174,33 @@ class DataSource:
                 cached["date"] = pd.to_datetime(cached["date"])
                 return cached
             self._warn(f"指数 {index_code} 历史获取失败且无缓存：{e}")
+            return None
+
+    # ------------------------------------------------------------------
+    # 上证指数日线（新浪），用于「市场状态」模块（三势战法）
+    # ------------------------------------------------------------------
+    def fetch_sse_index_hist(self) -> pd.DataFrame | None:
+        cache_name = "sse_index_000001"
+        try:
+            raw = _retry(lambda: ak.stock_zh_index_daily(symbol="sh000001"), "上证指数日线")
+            df = pd.DataFrame({
+                "date": pd.to_datetime(raw["date"]),
+                "open": pd.to_numeric(raw["open"], errors="coerce"),
+                "high": pd.to_numeric(raw["high"], errors="coerce"),
+                "low": pd.to_numeric(raw["low"], errors="coerce"),
+                "close": pd.to_numeric(raw["close"], errors="coerce"),
+            }).dropna(subset=["close"]).drop_duplicates("date").sort_values("date").reset_index(drop=True)
+            if df.empty:
+                raise RuntimeError("返回空数据")
+            write_cache(df, cache_name)
+            return df
+        except Exception as e:  # noqa: BLE001
+            cached = read_cache(cache_name)
+            if cached is not None and not cached.empty:
+                self._warn(f"上证指数日线接口失败，使用本地缓存：{e}")
+                cached["date"] = pd.to_datetime(cached["date"])
+                return cached
+            self._warn(f"上证指数日线获取失败且无缓存：{e}")
             return None
 
     # ------------------------------------------------------------------

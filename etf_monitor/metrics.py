@@ -140,6 +140,23 @@ def calc_premium(price: float | None, nav: float | None) -> float | None:
         return None
 
 
+def rsi(close: pd.Series | None, period: int = 6) -> float | None:
+    """RSI（通达信口径：SMA 平滑，alpha=1/period）。用于诊断表 RSI6 辅助止盈提示。"""
+    if close is None:
+        return None
+    c = pd.to_numeric(close, errors="coerce").dropna().astype(float)
+    if len(c) < period + 2:
+        return None
+    diff = c.diff().dropna()
+    up = diff.clip(lower=0.0)
+    down = (-diff).clip(lower=0.0)
+    au = up.ewm(alpha=1.0 / period, adjust=False).mean().iloc[-1]
+    ad = down.ewm(alpha=1.0 / period, adjust=False).mean().iloc[-1]
+    if au + ad == 0:
+        return 50.0
+    return round(float(100.0 * au / (au + ad)), 2)
+
+
 def pct_change(new: float | None, old: float | None) -> float | None:
     try:
         if new is None or old is None or old == 0:

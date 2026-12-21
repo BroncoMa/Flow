@@ -12,8 +12,10 @@ import pandas as pd
 import streamlit as st
 
 from etf_monitor import config as C
+from etf_monitor import grid as G
 from etf_monitor import portfolio as P
 from etf_monitor import report as RP
+from etf_monitor import rules_config as RC
 from etf_monitor import storage as S
 from etf_monitor.pipeline import parse_codes, run_refresh
 
@@ -73,6 +75,16 @@ def _explain(row: dict) -> str:
     else:
         lines.append("- ERP：数据缺失")
     lines.append(f"- 近一年最大回撤：{_fmt_num(row.get('max_drawdown_250d'), 2, '%')}")
+    rsi6 = row.get("rsi6")
+    if rsi6 is not None and not pd.isna(rsi6):
+        rsi_txt = ""
+        if float(rsi6) > RC.RSI["alert"]:
+            rsi_txt = f"（>{RC.RSI['alert']:.0f} 标红，辅助止盈提示，不生成卖出指令）"
+        elif float(rsi6) > RC.RSI["warn"]:
+            rsi_txt = f"（>{RC.RSI['warn']:.0f} 标黄，辅助止盈提示，不生成卖出指令）"
+        lines.append(f"- RSI6：{float(rsi6):.2f}{rsi_txt}")
+    else:
+        lines.append("- RSI6：数据缺失")
     if row.get("shares"):
         lines.append(
             f"- 持仓：{row.get('shares'):,.0f} 份，成本价 {_fmt_num(row.get('cost_price'), 3)}，"
@@ -84,6 +96,9 @@ def _explain(row: dict) -> str:
     if row.get("is_qdii"):
         lines.append(
             f"- QDII 溢价率：{_fmt_num(row.get('premium_rate'), 2, '%')}（市价 {_fmt_num(row.get('price'), 3)} / 净值 {_fmt_num(row.get('nav'), 4)}，净值日期 {row.get('nav_date') or '未知'}）"
+        )
+        lines.append(
+            f"- 跨境溢价三档：{row.get('premium_grade') or '数据缺失'}（<8% 优选 / 8%~10% 观望 / >=10% 放弃）"
         )
     # 状态判定依据
     status = row.get("status_tag")
@@ -106,6 +121,18 @@ def _explain(row: dict) -> str:
         f"跟踪误差 {_fmt_num(row.get('tracking_error'), 3, '%')}｜评级「{row.get('quality_grade') or '数据缺失'}」"
         + (f"（{row.get('quality_note')}）" if row.get("quality_note") else "")
     )
+    if row.get("fee_rate") is not None and not pd.isna(row.get("fee_rate")):
+        lines.append(f"- 综合费率（管理费+托管费）：{float(row.get('fee_rate')):.2f}%")
+    if row.get("stop_loss"):
+        lines.append(
+            f"- 止损规则：浮亏 {_fmt_num(row.get('pnl_pct'), 1, '%')}（≤{RC.STOP_LOSS['loss_pct']:.0f}%）且当前权重 "
+            f"{_fmt_num(row.get('current_weight'), 2, '%')}（<{RC.STOP_LOSS['weight_max']:.0f}%）→ 自动并入淘汰池（P0），不占用 P2"
+        )
+    if row.get("grid_up_pct") or row.get("grid_down_pct"):
+        lines.append(
+            f"- 网格覆盖：上沿 {_fmt_num(row.get('grid_up_pct'), 1, '%') if row.get('grid_up_pct') else '继承全局'} / "
+            f"下沿 {_fmt_num(row.get('grid_down_pct'), 1, '%') if row.get('grid_down_pct') else '继承全局'}"
+        )
     if row.get("notes"):
         lines.append(f"- 备注：{row.get('notes')}")
     return "\n".join(lines)
@@ -147,6 +174,10 @@ for r in inst.to_dict("records"):
     price = price_map.get(r["code"])
     override = r.get("dividend_yield_override")
     override = float(override) if override is not None and pd.notna(override) and float(override) > 0 else 0.0
+    g_up = r.get("grid_up_pct")
+    g_up = float(g_up) if g_up is not None and pd.notna(g_up) and float(g_up) > 0 else 0.0
+    g_down = r.get("grid_down_pct")
+    g_down = float(g_down) if g_down is not None and pd.notna(g_down) and float(g_down) > 0 else 0.0
     cfg_rows.append({
         "代码": r["code"],
         "名称": r["name"],
@@ -154,6 +185,8 @@ for r in inst.to_dict("records"):
         "目标权重%": float(r["target_weight"] or 0.0),
         "跟踪指数": r["index_code"] or "",
         "股息率覆盖%": override,
+        "网格上沿%": g_up,
+        "网格下沿%": g_down,
         "持仓份数": shares,
         "成本价": cost,
         "现价": price,
@@ -179,6 +212,14 @@ with st.form("cfg_form"):
                 "股息率覆盖%", min_value=0.0, max_value=20.0, step=0.1, format="%.2f",
                 help="本地无股息率数据源的红利类（如港股红利 513920）可手工填写，0 表示不覆盖",
             ),
+            "网格上沿%": st.column_config.NumberColumn(
+                "网格上沿%", min_value=0.0, max_value=50.0, step=0.5, format="%.1f",
+                help="可选：单只网格基准价上方百分比，0=继承全局（±20%）；创业板/科创等可设 8%",
+            ),
+            "网格下沿%": st.column_config.NumberColumn(
+                "网格下沿%", min_value=0.0, max_value=50.0, step=0.5, format="%.1f",
+                help="可选：单只网格基准价下方百分比，0=继承全局（±20%）；红利/中证500 等可设 5%",
+            ),
             "持仓份数": st.column_config.NumberColumn("持仓份数", min_value=0.0, step=100.0, format="%.0f"),
             "成本价": st.column_config.NumberColumn("成本价", min_value=0.0, step=0.001, format="%.3f"),
             "现价": st.column_config.NumberColumn("现价", format="%.3f"),
@@ -200,6 +241,10 @@ if save_clicked:
         code = str(r["代码"]).zfill(6)
         override = r.get("股息率覆盖%")
         override = float(override) if override is not None and pd.notna(override) and float(override) > 0 else None
+        g_up = r.get("网格上沿%")
+        g_up = float(g_up) if g_up is not None and pd.notna(g_up) and float(g_up) > 0 else None
+        g_down = r.get("网格下沿%")
+        g_down = float(g_down) if g_down is not None and pd.notna(g_down) and float(g_down) > 0 else None
         inst_rows.append({
             "code": code,
             "name": r["名称"],
@@ -207,6 +252,8 @@ if save_clicked:
             "target_weight": float(r["目标权重%"] or 0.0),
             "index_code": str(r["跟踪指数"] or "").strip(),
             "dividend_yield_override": override,
+            "grid_up_pct": g_up,
+            "grid_down_pct": g_down,
         })
         hold_rows.append({"code": code, "shares": float(r["持仓份数"] or 0.0), "cost_price": float(r["成本价"] or 0.0)})
     old = S.load_instruments().set_index("code")
@@ -290,6 +337,32 @@ with st.container(border=True):
         f"季度检查窗口 {'/'.join(str(m) for m in ps['rebalance_months'])} 月；本期是否在窗口：{win_txt}"
     )
 
+# ---------------------------------------------------------------------------
+# 市场状态（三势战法 · 上证指数）
+# ---------------------------------------------------------------------------
+ms_raw = S.get_config("market_state")
+ms = None
+if ms_raw:
+    try:
+        ms = json.loads(ms_raw) if isinstance(ms_raw, str) else ms_raw
+    except Exception:
+        ms = None
+with st.container(border=True):
+    st.markdown("**市场状态（三势战法 · 上证指数）**")
+    if ms and ms.get("ok"):
+        s1, s2, s3, s4 = st.columns([1.3, 1.0, 1.0, 1.0])
+        s1.metric("状态", ms.get("label"))
+        s2.metric("30日涨幅", f"{ms.get('ret30', 0):+.2f}%")
+        s3.metric("30日振幅", f"{ms.get('amp30', 0):.2f}%")
+        s4.metric("60日跌幅", f"{ms.get('ret60', 0):+.2f}%")
+        st.markdown(f"- 建议：{ms.get('advice')}　（{ms.get('note')}）")
+        st.caption(
+            f"指数数据日期 {ms.get('date')} · 收盘 {ms.get('close')} · 规则：30日涨幅≥{RC.MARKET_STATE['ret30_min']:.0f}%→上涨趋势；"
+            f"30日振幅≤{RC.MARKET_STATE['amp30_max']:.0f}%→震荡趋势；60日跌幅≤{RC.MARKET_STATE['ret60_max']:.0f}%→下跌趋势"
+        )
+    else:
+        st.info("暂无市场状态数据，点击「刷新数据」后生成。")
+
 left, right = st.columns([2.15, 1.0])
 
 # ---------------------------------------------------------------------------
@@ -302,13 +375,28 @@ with left:
     view["tags_str"] = view["tags"].apply(lambda t: "、".join(t) if isinstance(t, (list, tuple)) else (t or ""))
     show_cols = [
         "code", "name", "type_label", "price", "market_value", "pnl_pct", "current_weight", "target_weight", "deviation",
-        "pe", "pe_pct", "dividend_yield", "erp", "erp_pct", "max_drawdown_250d",
-        "corr_60d", "corr_250d", "premium_rate", "anchor_name", "anchor_value", "anchor_judge",
-        "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade",
+        "pe", "pe_pct", "dividend_yield", "erp", "erp_pct", "max_drawdown_250d", "rsi6",
+        "corr_60d", "corr_250d", "premium_rate", "premium_grade", "anchor_name", "anchor_value", "anchor_judge",
+        "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "fee_rate",
         "status_tag", "tags_str", "data_date",
     ]
+
+    def _rsi_style(v):
+        try:
+            if v is None or pd.isna(v):
+                return ""
+            v = float(v)
+        except Exception:
+            return ""
+        if v > RC.RSI["alert"]:
+            return "background-color: #f8d7da; color: #842029; font-weight: 700"
+        if v > RC.RSI["warn"]:
+            return "background-color: #fff3cd; color: #664d03; font-weight: 700"
+        return ""
+
+    styled = view[show_cols].style.map(_rsi_style, subset=["rsi6"])
     st.dataframe(
-        view[show_cols],
+        styled,
         hide_index=True,
         width="stretch",
         height=min(38 * (len(view) + 1) + 10, 620),
@@ -328,9 +416,15 @@ with left:
             "erp": st.column_config.NumberColumn("ERP%", format="%.2f"),
             "erp_pct": st.column_config.NumberColumn("ERP分位%", format="%.1f"),
             "max_drawdown_250d": st.column_config.NumberColumn("近一年最大回撤%", format="%.1f"),
+            "rsi6": st.column_config.NumberColumn(
+                "RSI6", format="%.1f", help="RSI6：>80 标黄、>90 标红，仅作辅助止盈提示，不自动生成卖出指令"
+            ),
             "corr_60d": st.column_config.NumberColumn("60日相关性", format="%.2f"),
             "corr_250d": st.column_config.NumberColumn("250日相关性", format="%.2f"),
             "premium_rate": st.column_config.NumberColumn("QDII溢价率%", format="%.2f"),
+            "premium_grade": st.column_config.TextColumn(
+                "溢价档位", width="small", help="跨境ETF三档：<8% 优选 / 8%~10% 观望 / >=10% 放弃"
+            ),
             "anchor_name": st.column_config.TextColumn("替代锚名称", width="medium"),
             "anchor_value": st.column_config.TextColumn("替代锚数值", width="medium"),
             "anchor_judge": st.column_config.TextColumn("替代锚判断", width="large"),
@@ -338,10 +432,15 @@ with left:
             "avg_amount_20d": st.column_config.NumberColumn("20日均成交额(亿)", format="%.2f"),
             "tracking_error": st.column_config.NumberColumn("跟踪误差%", format="%.3f"),
             "quality_grade": st.column_config.TextColumn("质量评级", width="small"),
+            "fee_rate": st.column_config.NumberColumn("综合费率%", format="%.2f"),
             "status_tag": st.column_config.TextColumn("状态", width="small"),
             "tags_str": st.column_config.TextColumn("附加标签", width="small"),
             "data_date": st.column_config.TextColumn("数据日期", width="small"),
         },
+    )
+    st.caption(
+        f"RSI6：>{RC.RSI['warn']:.0f} 标黄、>{RC.RSI['alert']:.0f} 标红，仅作辅助止盈提示，不自动生成卖出指令。"
+        "跨境ETF溢价三档：<8% 优选 / 8%~10% 观望 / >=10% 放弃。"
     )
     st.caption("点开下方标的查看指标数值与判定依据：")
     for r in view.to_dict("records"):
@@ -369,6 +468,23 @@ with right:
                     extra += f"（约 {int(shares)} 份）"
                 st.caption(extra)
             st.divider()
+
+# ---------------------------------------------------------------------------
+# 网格参考（参数化：基准价 ±20%、10 份，可配置）
+# ---------------------------------------------------------------------------
+with st.expander(f"网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC.GRID['levels']} 份，可调整）", expanded=False):
+    g1, g2, g3 = st.columns([1.0, 1.0, 3.0])
+    grid_range = g1.number_input("基准价 ±%", min_value=5.0, max_value=50.0, value=float(RC.GRID["range_pct"]), step=1.0, key="grid_range")
+    grid_levels = g2.number_input("份数（格数）", min_value=2, max_value=50, value=int(RC.GRID["levels"]), step=1, key="grid_levels")
+    g3.caption(
+        f"基准价默认取各标的最新价；每份份数 = 持仓份数 ÷ {int(grid_levels)}（向下取整到 100 份，最低 100 份）。"
+        "单只可在配置表填写「网格上沿%/网格下沿%」覆盖全局（如创业板/科创 8%、红利/500 5%，0=继承）。仅生成参考价位，不自动生成买卖指令。"
+    )
+    grid_df = G.build_grid(diag, range_pct=grid_range, levels=grid_levels)
+    if grid_df.empty:
+        st.info("暂无可生成网格的标的（缺最新价）。")
+    else:
+        st.dataframe(grid_df, hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------------------
 # 日报导出 + 历史对比

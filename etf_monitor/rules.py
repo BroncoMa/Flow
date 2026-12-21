@@ -61,34 +61,50 @@ def classify(row: dict) -> tuple[str, list[str]]:
 
     tags: list[str] = []
     if premium is not None:
-        tier = RC.premium_tier(premium)  # 分级：>8% 强溢价警告 / >5% 高溢价警告 / >2% 溢价关注
+        tier = RC.premium_tier(premium)  # 分级：>=10% 放弃 / >=8% 观望 / >5% 高溢价警告 / >2% 溢价关注
         if tier and tier.get("level") and tier["level"] != RC.PREMIUM_NORMAL_LEVEL:
             tags.append(tier["level"])
     dup_corr = _num(row.get("dup_corr"))
     if dup_corr is not None and dup_corr > C.CORR_WARN:
         tags.append("重复配置")
+    if row.get("stop_loss"):
+        tags.append("止损→淘汰池")
     return status, tags
 
 
-def _pick_keep(a: dict, b: dict, has_targets: bool, has_holdings: bool) -> tuple[dict, dict]:
-    """在高度相关的两只核心/卫星标的中决定保留哪一只。"""
-    # 1) 核心优先于卫星
-    a_core = a.get("type") == C.TYPE_CORE
-    b_core = b.get("type") == C.TYPE_CORE
-    if a_core != b_core:
-        return (a, b) if a_core else (b, a)
-    # 2) 目标权重高者优先
+_STATUS_RANK = {"低估": 0, "合理": 1, "偏高": 2, "高估": 3}
+
+
+def _pick_keep(a: dict, b: dict, has_targets: bool, has_holdings: bool) -> tuple[dict, dict, str]:
+    """重复配置取舍：权重 -> 估值 -> 费率 -> 代码稳定性。返回 (保留, 清仓, 依据说明)。"""
+    # 1) 权重：有目标权重时先比目标权重，否则比当前权重
     if has_targets:
-        aw, bw = _num(a.get("target_weight")) or 0, _num(b.get("target_weight")) or 0
+        aw, bw = _num(a.get("target_weight")) or 0.0, _num(b.get("target_weight")) or 0.0
         if abs(aw - bw) > 1e-9:
-            return (a, b) if aw > bw else (b, a)
-    # 3) 市值大者优先
-    if has_holdings:
-        am, bm = _num(a.get("market_value")) or 0, _num(b.get("market_value")) or 0
-        if abs(am - bm) > 1e-9:
-            return (a, b) if am > bm else (b, a)
-    # 4) 代码小者优先（保证结果稳定）
-    return (a, b) if str(a.get("code")) <= str(b.get("code")) else (b, a)
+            basis = f"权重：目标权重 {aw:.1f}% vs {bw:.1f}%"
+            return (a, b, basis) if aw > bw else (b, a, basis)
+    acw, bcw = _num(a.get("current_weight")) or 0.0, _num(b.get("current_weight")) or 0.0
+    if abs(acw - bcw) > 1e-9:
+        basis = f"权重：当前权重 {acw:.2f}% vs {bcw:.2f}%"
+        return (a, b, basis) if acw > bcw else (b, a, basis)
+    # 2) 估值：PE 分位低者保留；缺失时按状态排序（低估 > 合理 > 偏高 > 高估）
+    ape, bpe = _num(a.get("pe_pct")), _num(b.get("pe_pct"))
+    if ape is not None and bpe is not None and abs(ape - bpe) > 1e-9:
+        basis = f"估值：PE分位 {ape:.1f}% vs {bpe:.1f}%（更低者保留）"
+        return (a, b, basis) if ape < bpe else (b, a, basis)
+    asr = _STATUS_RANK.get(str(a.get("status_tag") or ""), 9)
+    bsr = _STATUS_RANK.get(str(b.get("status_tag") or ""), 9)
+    if asr != bsr:
+        basis = f"估值：状态「{a.get('status_tag') or '—'}」vs「{b.get('status_tag') or '—'}」"
+        return (a, b, basis) if asr < bsr else (b, a, basis)
+    # 3) 费率：综合费率低者保留
+    af, bf = _num(a.get("fee_rate")), _num(b.get("fee_rate"))
+    if af is not None and bf is not None and abs(af - bf) > 1e-9:
+        basis = f"费率：综合费率 {af:.2f}% vs {bf:.2f}%（更低者保留）"
+        return (a, b, basis) if af < bf else (b, a, basis)
+    # 4) 稳定性兜底：代码小者保留
+    basis = "权重/估值/费率均相同，按代码稳定性保留"
+    return (a, b, basis) if str(a.get("code")) <= str(b.get("code")) else (b, a, basis)
 
 
 def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
@@ -121,17 +137,33 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
         mv = _num(r.get("market_value"))
         return mv if mv and mv > 0 else None
 
-    # ---------------- P0 淘汰池 -> 建议清仓 ----------------
+    # ---------------- P0 淘汰池 / 止损清仓 ----------------
     for r in rows:
+        mv = mkt_value(r)
+        pnl = _num(r.get("pnl_pct"))
+        w = _num(r.get("current_weight"))
+        loss_hit = bool(r.get("stop_loss")) or (
+            pnl is not None and pnl <= RC.STOP_LOSS["loss_pct"]
+            and w is not None and w < RC.STOP_LOSS["weight_max"]
+        )
         if r.get("type") == C.TYPE_ELIMINATE:
-            mv = mkt_value(r)
             reason = "标注为淘汰池"
             if mv:
                 reason += f"，当前市值约 {mv:,.0f} 元"
             reason += "，建议清仓回收现金"
             put(r, "P0", "建议清仓", reason, round(mv, 2) if mv else None, None)
+        elif loss_hit and (r.get("shares") or 0) > 0:
+            pnl_txt = f"{pnl:.1f}%" if pnl is not None else "未知"
+            w_txt = f"{w:.2f}%" if w is not None else "未知"
+            reason = (
+                f"浮亏 {pnl_txt}（≤{RC.STOP_LOSS['loss_pct']:.0f}%）且当前权重 {w_txt}（<{RC.STOP_LOSS['weight_max']:.0f}%），"
+                "触发止损规则：自动并入淘汰池，建议清仓回收现金（不占用 P2 补仓）"
+            )
+            if mv:
+                reason += f"；当前市值约 {mv:,.0f} 元"
+            put(r, "P0", "建议清仓（止损）", reason, round(mv, 2) if mv else None, None)
 
-    # ---------------- P1 相关性>0.9 的重复配置 -> 合并 ----------------
+    # ---------------- P1 相关性>0.9 的重复配置 -> 留哪只/清哪只（依据：权重 -> 估值 -> 费率） ----------------
     by_code = {r["code"]: r for r in rows}
     pairs = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -147,30 +179,31 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
         a, b = r, by_code.get(dc)
         if b is None:
             continue
-        if a.get("type") not in (C.TYPE_CORE, C.TYPE_SATELLITE):
-            continue
-        if b.get("type") not in (C.TYPE_CORE, C.TYPE_SATELLITE):
-            continue
         pairs.append((corr, a, b))
     pairs.sort(key=lambda x: -x[0])
     dropped: set[str] = set()
+    keep_notes: dict[str, list[str]] = {}
     for corr, a, b in pairs:
-        if a["code"] in dropped or b["code"] in dropped:
+        ca, cb = a["code"], b["code"]
+        # 其中一只已被 P0/P1 处置：另一只保留，并记录结论（保证每对都有「留/清」结论）
+        if ca in assigned or cb in assigned:
+            kept, gone = (b, a) if ca in assigned else (a, b)
+            keep_notes.setdefault(kept["code"], []).append(
+                f"与 {gone.get('name')}({gone['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → 保留本只"
+                f"（{gone['code']} 已由 {assigned[gone['code']]['priority']} 处置）"
+            )
             continue
-        keep, drop = _pick_keep(a, b, has_targets, has_holdings)
-        if drop["code"] in assigned:  # 已被 P0 覆盖
-            keep, drop = drop, keep
-            if drop["code"] in assigned or drop["code"] in dropped:
-                continue
-        if drop["code"] in assigned:
-            continue
+        keep, drop, basis = _pick_keep(a, b, has_targets, has_holdings)
         dropped.add(drop["code"])
         mv = mkt_value(drop)
         put(
-            drop, "P1", "建议合并（清仓/减仓重复项）",
-            f"与 {keep.get('name')}({keep.get('code')}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置，"
-            f"建议合并（保留 {keep.get('name')}）",
+            drop, "P1", "建议合并（清仓重复项）",
+            f"与 {keep.get('name')}({keep['code']}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置 → "
+            f"保留 {keep.get('name')}({keep['code']})，清仓 {drop.get('name')}({drop['code']})；依据：{basis}",
             round(mv, 2) if mv else None, None,
+        )
+        keep_notes.setdefault(keep["code"], []).append(
+            f"与 {drop.get('name')}({drop['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → 保留本只，清仓 {drop['code']}（依据：{basis}）"
         )
 
     # ---------------- P2 低配补仓 / P3 超配减仓 ----------------
@@ -296,6 +329,9 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
                 reason += "，持有观察"
             else:
                 reason = f"状态「{status}」，持有观察"
+        kn = keep_notes.get(r["code"])
+        if kn:
+            reason = f"{reason}；重复配置结论：{'；'.join(kn)}"
         put(r, "P6", "持有/观察", reason)
 
     out = sorted(assigned.values(), key=lambda s: (s["priority"], str(s["code"])))

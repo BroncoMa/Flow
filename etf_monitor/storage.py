@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS instruments (
     is_bond INTEGER DEFAULT 0,
     is_commodity INTEGER DEFAULT 0,
     dividend_yield_override REAL,
+    grid_up_pct REAL,
+    grid_down_pct REAL,
     updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS holdings (
@@ -56,11 +58,13 @@ CREATE TABLE IF NOT EXISTS snapshots (
     erp REAL,
     erp_pct REAL,
     max_drawdown_250d REAL,
+    rsi6 REAL,
     corr_60d REAL,
     corr_250d REAL,
     dup_code TEXT,
     dup_corr REAL,
     premium_rate REAL,
+    premium_grade TEXT,
     pnl_amount REAL,
     pnl_pct REAL,
     anchor_name TEXT,
@@ -75,6 +79,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     tracking_error REAL,
     quality_grade TEXT,
     quality_note TEXT,
+    fee_rate REAL,
+    stop_loss INTEGER,
+    grid_up_pct REAL,
+    grid_down_pct REAL,
     status_tag TEXT,
     tags TEXT,
     data_date TEXT,
@@ -127,12 +135,16 @@ def init_db() -> None:
             ("anchor_reason", "TEXT"),
             ("fund_scale", "REAL"), ("avg_amount_20d", "REAL"), ("tracking_error", "REAL"),
             ("quality_grade", "TEXT"), ("quality_note", "TEXT"),
+            ("rsi6", "REAL"), ("premium_grade", "TEXT"),
+            ("fee_rate", "REAL"), ("stop_loss", "INTEGER"),
+            ("grid_up_pct", "REAL"), ("grid_down_pct", "REAL"),
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE snapshots ADD COLUMN {col} {typ}")
         icols = {r[1] for r in conn.execute("PRAGMA table_info(instruments)").fetchall()}
-        if "dividend_yield_override" not in icols:
-            conn.execute("ALTER TABLE instruments ADD COLUMN dividend_yield_override REAL")
+        for col, typ in (("dividend_yield_override", "REAL"), ("grid_up_pct", "REAL"), ("grid_down_pct", "REAL")):
+            if col not in icols:
+                conn.execute(f"ALTER TABLE instruments ADD COLUMN {col} {typ}")
     # 首次运行写入默认标的池
     with _conn() as conn:
         n = conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0]
@@ -158,7 +170,8 @@ def load_instruments() -> pd.DataFrame:
     with _conn() as conn:
         df = pd.read_sql_query(
             "SELECT code, name, type, target_weight, index_code, "
-            "is_dividend, is_qdii, is_bond, is_commodity, dividend_yield_override "
+            "is_dividend, is_qdii, is_bond, is_commodity, dividend_yield_override, "
+            "grid_up_pct, grid_down_pct "
             "FROM instruments ORDER BY rowid",
             conn,
         )
@@ -172,19 +185,23 @@ def save_instruments(df: pd.DataFrame) -> None:
         for r in df.to_dict("records"):
             conn.execute(
                 "INSERT INTO instruments (code, name, type, target_weight, index_code, "
-                "is_dividend, is_qdii, is_bond, is_commodity, dividend_yield_override, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "is_dividend, is_qdii, is_bond, is_commodity, dividend_yield_override, "
+                "grid_up_pct, grid_down_pct, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(code) DO UPDATE SET name=excluded.name, type=excluded.type, "
                 "target_weight=excluded.target_weight, index_code=excluded.index_code, "
                 "is_dividend=excluded.is_dividend, is_qdii=excluded.is_qdii, "
                 "is_bond=excluded.is_bond, is_commodity=excluded.is_commodity, "
-                "dividend_yield_override=excluded.dividend_yield_override, updated_at=excluded.updated_at",
+                "dividend_yield_override=excluded.dividend_yield_override, "
+                "grid_up_pct=excluded.grid_up_pct, grid_down_pct=excluded.grid_down_pct, "
+                "updated_at=excluded.updated_at",
                 (
                     r["code"], r.get("name"), r.get("type", C.TYPE_UNCLASSIFIED),
                     float(r.get("target_weight") or 0), r.get("index_code") or "",
                     int(r.get("is_dividend") or 0), int(r.get("is_qdii") or 0),
                     int(r.get("is_bond") or 0), int(r.get("is_commodity") or 0),
-                    _none_if_nan(r.get("dividend_yield_override")), now,
+                    _none_if_nan(r.get("dividend_yield_override")),
+                    _none_if_nan(r.get("grid_up_pct")), _none_if_nan(r.get("grid_down_pct")), now,
                 ),
             )
 
@@ -225,11 +242,12 @@ def save_snapshot(snapshot_date: str, diag: pd.DataFrame) -> None:
         "date", "code", "name", "type", "index_code", "price", "nav", "nav_date", "shares",
         "cost_price", "market_value", "current_weight", "target_weight", "deviation",
         "pe", "pe_pct", "pe_window", "pb", "pb_pct", "pb_window", "dividend_yield",
-        "erp", "erp_pct", "max_drawdown_250d", "corr_60d", "corr_250d", "dup_code", "dup_corr",
-        "premium_rate", "pnl_amount", "pnl_pct",
+        "erp", "erp_pct", "max_drawdown_250d", "rsi6", "corr_60d", "corr_250d", "dup_code", "dup_corr",
+        "premium_rate", "premium_grade", "pnl_amount", "pnl_pct",
         "anchor_name", "anchor_value", "anchor_judge", "anchor_state",
         "anchor_priority", "anchor_action", "anchor_reason",
         "fund_scale", "avg_amount_20d", "tracking_error", "quality_grade", "quality_note",
+        "fee_rate", "stop_loss", "grid_up_pct", "grid_down_pct",
         "status_tag", "tags", "data_date", "valuation_date", "notes",
         "is_dividend", "is_qdii", "is_bond", "is_commodity",
     ]

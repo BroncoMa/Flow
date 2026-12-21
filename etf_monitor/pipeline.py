@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -10,6 +12,7 @@ import pandas as pd
 
 from . import anchors as A
 from . import config as C
+from . import market_state as MS
 from . import metrics as M
 from . import quality as Q
 from . import rules as R
@@ -28,6 +31,7 @@ class RefreshResult:
     cash: float = 0.0
     data_date: str = ""
     rebalance_window: bool = False
+    market_state: dict | None = None
 
 
 def _num(v):
@@ -54,6 +58,19 @@ def parse_codes(text: str) -> list[str]:
         if len(digits) == 6 and digits not in out:
             out.append(digits)
     return out
+
+
+def _parse_fee_pct(txt) -> float | None:
+    """解析「0.50%」类费率文本为数值（%）。"""
+    if txt is None:
+        return None
+    m = re.search(r"([\d.]+)\s*%", str(txt))
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
 
 
 def _auto_flags(name: str, fund_type: str) -> dict:
@@ -123,6 +140,9 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             }
     gold = ds.fetch_gold()
 
+    # 2.6) 市场状态（三势战法）：上证指数近 60 日线 -> 30日涨幅/30日振幅/60日跌幅
+    market_state = MS.evaluate(ds.fetch_sse_index_hist())
+
     # 3) 估值数据（按去重后的指数并发）
     index_codes = sorted({
         (inst.get(c, {}).get("index_code") or C.INDEX_MAP.get(c, "")) for c in codes
@@ -179,12 +199,27 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
 
         nav = _num(info.get("nav"))
         nav_date = str(info.get("nav_date")) if info.get("nav_date") else ""
+        # 净值兜底：ETF 列表最新净值缺失（QDII 常滞后/未披露）时，用基金净值历史的最新一条
+        if nav is None:
+            nh = nav_hists.get(c)
+            if nh is not None and not nh.empty and "nav" in nh.columns:
+                nh2 = nh.dropna(subset=["nav"])
+                if not nh2.empty:
+                    nav = _num(nh2["nav"].iloc[-1])
+                    nav_date = pd.to_datetime(nh2["date"].iloc[-1]).strftime("%Y-%m-%d")
+                    notes.append(f"净值取自基金净值历史（{nav_date}）")
 
         auto = _auto_flags(official, str(info.get("fund_type") or ""))
         flags = {k: int(meta.get(k) or auto[k]) for k in auto}
         if c in C.PROXY_NOTES:
             notes.append(C.PROXY_NOTES[c])
         div_override = _num(meta.get("dividend_yield_override"))
+        grid_up_override = _num(meta.get("grid_up_pct"))
+        grid_down_override = _num(meta.get("grid_down_pct"))
+        if grid_up_override is not None and grid_up_override <= 0:
+            grid_up_override = None
+        if grid_down_override is not None and grid_down_override <= 0:
+            grid_down_override = None
 
         # ---- 估值 ----
         idx = str(meta.get("index_code") or C.INDEX_MAP.get(c, "") or "")
@@ -266,6 +301,12 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
                 growth = nav_hist.set_index("date")["growth"].astype(float).dropna()
                 tracking_error = M.calc_tracking_error(growth, ih.set_index("date")["close"].astype(float))
         q = Q.evaluate(fund_scale, avg_amount_20d, tracking_error)
+        # 综合费率（管理费 + 托管费，%），用于重复配置取舍（权重 -> 估值 -> 费率）
+        fee_rate = None
+        mf = _parse_fee_pct(finfo.get("mgmt_fee"))
+        cf = _parse_fee_pct(finfo.get("cust_fee"))
+        if mf is not None or cf is not None:
+            fee_rate = round((mf or 0.0) + (cf or 0.0), 3)
 
         # ---- 持仓与权重 ----
         shares = _num(hold.get(c, {}).get("shares")) or 0.0
@@ -278,11 +319,21 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
         if shares and price is not None and cost_price:
             pnl_amount = round((price - cost_price) * shares, 2)
             pnl_pct = round((price / cost_price - 1.0) * 100.0, 2)
+        # 止损/清仓规则：单品种亏损 >20% 且权重 <3% -> 自动标记淘汰池（P0），不占用 P2
+        stop_loss = 0
+        if shares and pnl_pct is not None and cur_w is not None:
+            if pnl_pct <= RC.STOP_LOSS["loss_pct"] and cur_w < RC.STOP_LOSS["weight_max"]:
+                stop_loss = 1
 
         # ---- 回撤 / 相关性 ----
         mdd = M.max_drawdown(close_series) if close_series is not None else None
         corr60 = M.correlation(close_series, bench_close, 60) if close_series is not None and bench_close is not None else None
         corr250 = M.correlation(close_series, bench_close, 250) if close_series is not None and bench_close is not None else None
+
+        # ---- RSI6（辅助止盈提示，不生成卖出指令）----
+        rsi6 = M.rsi(close_series, RC.RSI["period"]) if close_series is not None else None
+        # ---- 跨境 ETF 溢价三档（<8% 优选 / 8%~10% 观望 / >=10% 放弃）----
+        prem_grade = RC.qdii_premium_grade(premium) if flags["is_qdii"] else None
 
         row = {
             "date": "",
@@ -309,17 +360,21 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
             "erp": erp,
             "erp_pct": erp_pct,
             "max_drawdown_250d": mdd,
+            "rsi6": rsi6,
             "corr_60d": corr60,
             "corr_250d": corr250,
             "dup_code": dup.get(c, (None, None))[0],
             "dup_corr": round(dup[c][1], 3) if c in dup else None,
             "premium_rate": premium,
+            "premium_grade": prem_grade["label"] if prem_grade else None,
             "pnl_amount": pnl_amount,
             "pnl_pct": pnl_pct,
             "anchor_name": None, "anchor_value": None, "anchor_judge": None, "anchor_state": None,
             "anchor_priority": None, "anchor_action": None, "anchor_reason": None,
             "fund_scale": fund_scale, "avg_amount_20d": avg_amount_20d, "tracking_error": tracking_error,
             "quality_grade": q["quality_grade"], "quality_note": q["quality_note"],
+            "fee_rate": fee_rate, "stop_loss": stop_loss,
+            "grid_up_pct": grid_up_override, "grid_down_pct": grid_down_override,
             "status_tag": "",
             "tags": [],
             "data_date": data_date,
@@ -345,7 +400,8 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
         new_instruments.append({
             "code": c, "name": name, "type": row["type"],
             "target_weight": tgt_w, "index_code": idx,
-            "dividend_yield_override": div_override, **flags,
+            "dividend_yield_override": div_override,
+            "grid_up_pct": grid_up_override, "grid_down_pct": grid_down_override, **flags,
         })
 
     diag = pd.DataFrame(rows)
@@ -375,10 +431,11 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
         S.save_instruments(pd.DataFrame(new_instruments))
     S.set_config("total_assets", total_assets or 0.0)
     S.set_config("cash_available", cash or 0.0)
+    S.set_config("market_state", json.dumps(market_state, ensure_ascii=False))
     S.set_config("last_refresh_at", datetime.now().isoformat(timespec="seconds"))
 
     return RefreshResult(
         diag=diag, signals=signals, warnings=list(ds.warnings), snapshot_date=snapshot_date,
         total_assets=total_assets or 0.0, cash=cash or 0.0, data_date=snapshot_date,
-        rebalance_window=rebalance_window,
+        rebalance_window=rebalance_window, market_state=market_state,
     )

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import pandas as pd
 
 from . import config as C
+from . import grid as G
 from . import portfolio as P
+from . import rules_config as RC
+from . import storage as S
 
 
 def _fmt(v, nd: int = 2, suffix: str = "") -> str:
@@ -46,6 +50,21 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
     out.append(f"- 刷新时间：{refresh_time}\n")
 
     out.append("## 2. 账户概况与组合体检\n")
+    ms_raw = S.get_config("market_state")
+    ms = None
+    if ms_raw:
+        try:
+            ms = json.loads(ms_raw) if isinstance(ms_raw, str) else ms_raw
+        except Exception:
+            ms = None
+    if ms and ms.get("ok"):
+        out.append(
+            f"- 市场状态（三势战法 · {ms.get('index_name')}，{ms.get('date')}）：**{ms.get('label')}**；"
+            f"30日涨幅 {ms.get('ret30', 0):+.2f}%，30日振幅 {ms.get('amp30', 0):.2f}%，"
+            f"60日跌幅 {ms.get('ret60', 0):+.2f}% → 建议：{ms.get('advice')}（{ms.get('note')}）"
+        )
+    else:
+        out.append("- 市场状态：数据缺失（刷新数据后生成）")
     out.append(f"- 账户总资产：{total_assets:,.2f} 元")
     out.append(f"- 可用现金：{cash:,.2f} 元")
     out.append(f"- 持仓市值：{total_mv:,.2f} 元")
@@ -78,18 +97,23 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
                 _fmt(r.get("pnl_pct"), 2, "%"),
                 _fmt(r.get("deviation"), 1), _fmt(r.get("pe"), 2), _fmt(r.get("pe_pct"), 1, "%"),
                 _fmt(r.get("dividend_yield"), 2, "%"), _fmt(r.get("premium_rate"), 2, "%"),
+                r.get("premium_grade") or "—", _fmt(r.get("rsi6"), 1),
                 r.get("anchor_name") or "—", r.get("anchor_value") or "—", r.get("anchor_judge") or "—",
                 _fmt(r.get("fund_scale"), 1), _fmt(r.get("avg_amount_20d"), 2), _fmt(r.get("tracking_error"), 3),
-                r.get("quality_grade") or "数据缺失",
+                r.get("quality_grade") or "数据缺失", _fmt(r.get("fee_rate"), 2),
                 r.get("status_tag") or "数据缺失",
                 "、".join(r.get("tags") or []) or "—",
             ])
         out.append(_table(
             pd.DataFrame(rows),
             ["代码", "名称", "类型", "当前权重", "目标权重", "盈亏%", "偏离(pp)", "PE", "PE分位", "股息率", "溢价率",
-             "替代锚名称", "替代锚数值", "替代锚判断", "规模(亿)", "20日均成交额(亿)", "跟踪误差%", "质量评级",
-             "状态", "附加标签"],
+             "溢价档位", "RSI6", "替代锚名称", "替代锚数值", "替代锚判断", "规模(亿)", "20日均成交额(亿)", "跟踪误差%",
+             "质量评级", "费率%", "状态", "附加标签"],
         ))
+        out.append(
+            f"\n> RSI6（{RC.RSI['period']}日）仅作辅助止盈提示：>{RC.RSI['warn']:.0f} 标黄、>{RC.RSI['alert']:.0f} 标红，不自动生成卖出指令；"
+            "跨境ETF溢价三档：<8% 优选 / 8%~10% 观望 / >=10% 放弃。"
+        )
         out.append("")
 
     out.append("## 4. 行动清单（按优先级）\n")
@@ -128,6 +152,24 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
         missing.append(f"- 数据源告警：{w}")
     out.append("\n".join(missing) if missing else "- 无")
     out.append("")
+
+    out.append(f"## 6. 网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC.GRID['levels']} 份，可配置）\n")
+    grid_df = G.build_grid(diag)
+    if grid_df.empty:
+        out.append("（无）\n")
+    else:
+        g_rows = [[
+            r.get("代码"), r.get("名称"), _fmt(r.get("基准价"), 3), _fmt(r.get("下沿"), 3), _fmt(r.get("上沿"), 3),
+            _fmt(r.get("上沿%"), 1, "%"), _fmt(r.get("下沿%"), 1, "%"),
+            _fmt(r.get("每格步长%"), 2, "%"), r.get("当前档位"), _fmt(r.get("下一买入价"), 3),
+            _fmt(r.get("下一卖出价"), 3), r.get("每份份数"), _fmt(r.get("每份金额"), 0),
+        ] for r in grid_df.to_dict("records")]
+        out.append(_table(
+            pd.DataFrame(g_rows),
+            ["代码", "名称", "基准价", "下沿", "上沿", "上沿%", "下沿%", "每格步长%", "当前档位",
+             "下一买入价", "下一卖出价", "每份份数", "每份金额"],
+        ))
+        out.append("")
     out.append("> 本报告由本地规则引擎生成，仅作为个人决策脚手架，不构成投资建议。")
     return "\n".join(out)
 
