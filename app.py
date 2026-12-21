@@ -267,6 +267,8 @@ if save_clicked:
     S.save_holdings(pd.DataFrame(hold_rows))
     S.set_config("total_assets", total_assets)
     S.set_config("cash_available", cash)
+    # 用户已在页面保存过配置：目标权重种子不再覆盖
+    S.set_config("targets_user_saved", "1")
     st.success("配置已保存。修改持仓/权重后请点击「刷新数据」重新生成诊断与行动清单。")
 
 # ---------------------------------------------------------------------------
@@ -311,6 +313,12 @@ st.markdown(
     f"**数据日期**：{data_date}　|　**账户总资产**：{total_assets:,.0f} 元　|　**可用现金**：{cash:,.0f} 元　|　"
     f"**持仓市值**：{total_mv:,.0f} 元　|　**总仓位**：{_fmt_num(pos_pct, 1, '%')}"
 )
+snap_d = str(S.get_config("snapshot_date", "") or "")
+mkt_d = str(S.get_config("market_data_date", "") or "")
+if snap_d and mkt_d and snap_d != mkt_d:
+    st.caption(
+        f"口径提示：快照日期 {snap_d} 晚于行情日期 {mkt_d}，价格/盈亏/权重按行情日收盘计算，口径可能滞后。"
+    )
 
 # ---------------------------------------------------------------------------
 # 组合体检
@@ -322,7 +330,7 @@ with st.container(border=True):
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("总仓位", _fmt_num(ps["position_pct"], 1, "%"))
     m2.metric("现金比例", _fmt_num(ps["cash_pct"], 1, "%"))
-    m3.metric("持仓数量", f"{ps['count']} 只")
+    m3.metric("持仓数量", f"{ps['held_count']} 只")
     m4.metric("前三大集中度", _fmt_num(ps["top3_pct"], 1, "%"))
     m5.metric("重复配置", f"{ps['dup_pairs']} 对")
     m6.metric("浮动盈亏", f"{ps['pnl_amount']:,.0f} 元" if ps["pnl_amount"] else "—")
@@ -332,7 +340,9 @@ with st.container(border=True):
     else:
         st.caption("组合层面无明显告警。")
     win_txt = "是" if ps.get("rebalance_window") else "否"
+    cash_tgt_txt = f"；现金目标 {ps['target_cash_pct']:.1f}%" if ps.get("target_cash_pct") else ""
     st.caption(
+        f"口径：总市值/浮动盈亏/持仓只数统一以最新持仓快照为准{cash_tgt_txt}。"
         f"再平衡规则：偏离目标权重 >{ps['deviation_pp']:.0f}pp 触发补仓/减仓（P2/P3）；"
         f"季度检查窗口 {'/'.join(str(m) for m in ps['rebalance_months'])} 月；本期是否在窗口：{win_txt}"
     )
@@ -481,6 +491,12 @@ with st.expander(f"网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC
         "单只可在配置表填写「网格上沿%/网格下沿%」覆盖全局（如创业板/科创 8%、红利/500 5%，0=继承）。仅生成参考价位，不自动生成买卖指令。"
     )
     grid_df = G.build_grid(diag, range_pct=grid_range, levels=grid_levels)
+    excluded = G.high_price_excluded(diag)
+    if excluded:
+        ex_txt = "、".join(f"{e['code']} {e['name']}（{e['price']:.2f} 元，一手 {e['lot_amount']:,.0f} 元）" for e in excluded)
+        st.caption(
+            f"已排除（单价 >{RC.GRID['max_price']:.0f} 元，一手金额 >1 万，默认不参与网格；该品种单价高，网格不适用/需手工调整）：{ex_txt}"
+        )
     if grid_df.empty:
         st.info("暂无可生成网格的标的（缺最新价）。")
     else:

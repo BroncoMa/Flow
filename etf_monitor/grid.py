@@ -1,8 +1,10 @@
 """网格交易参考模块（参数化：基准价 ±20%、10 份；支持单只 grid_up_pct / grid_down_pct 覆盖）。
 
-- 全局默认在 rules_config.GRID（range_pct=20、levels=10）；
+- 全局默认在 rules_config.GRID（range_pct=20、levels=10、max_price=10）；
 - 单只标的可在配置表填写 grid_up_pct / grid_down_pct（>0 生效，否则继承全局）；
-  例如创业板/科创等可设 8%，红利/中证500 可设 5%。
+  例如创业板/科创等可设 8%，红利/中证500 可设 5%；
+- 单价 > max_price（默认 10 元，一手 >1 万）的品种默认不参与网格；
+  若手工填写了覆盖参数则保留（levels 降到 3），并标注「每格金额过大，仅参考」。
 仅生成网格参考价位（下一买入/卖出价、当前档位），不自动生成买卖指令。
 """
 
@@ -25,6 +27,35 @@ def _pct_or_none(v) -> float | None:
         return None
 
 
+def _price(v) -> float | None:
+    try:
+        if v is None or pd.isna(v):
+            return None
+        f = float(v)
+        return f if f > 0 else None
+    except Exception:
+        return None
+
+
+def high_price_excluded(diag: pd.DataFrame) -> list[dict]:
+    """返回因单价 > GRID.max_price 被默认排除、且未填单只覆盖参数的品种列表。"""
+    limit = float(RC.GRID.get("max_price") or 0)
+    out: list[dict] = []
+    if diag is None or diag.empty or limit <= 0:
+        return out
+    for r in diag.to_dict("records"):
+        price = _price(r.get("price"))
+        if price is None or price <= limit:
+            continue
+        if _pct_or_none(r.get("grid_up_pct")) or _pct_or_none(r.get("grid_down_pct")):
+            continue
+        out.append({
+            "code": r.get("code"), "name": r.get("name"),
+            "price": round(price, 3), "lot_amount": round(price * 100, 0),
+        })
+    return out
+
+
 def build_grid(diag: pd.DataFrame, range_pct: float | None = None, levels: int | None = None,
                base_price: float | None = None) -> pd.DataFrame:
     """为每只标的生成网格参考。
@@ -34,65 +65,74 @@ def build_grid(diag: pd.DataFrame, range_pct: float | None = None, levels: int |
     - levels: 网格份数（默认 10 份）
     - base_price: 全局基准价覆盖（默认 None → 各标的最新价）
     单只覆盖：diag 行的 grid_up_pct / grid_down_pct（>0 时优先于全局 range_pct）。
+    单价 > GRID.max_price 且无单只覆盖的品种默认排除（见 high_price_excluded）。
     """
     cfg = RC.GRID
     rng = float(cfg["range_pct"] if range_pct is None else range_pct)
     n = int(cfg["levels"] if levels is None else levels)
     min_lot = int(cfg.get("min_lot") or 100)
+    limit = float(cfg.get("max_price") or 0)
     base_cfg = cfg.get("base_price") if base_price is None else base_price
     cols = [
         "代码", "名称", "基准价", "下沿", "上沿", "上沿%", "下沿%", "每格步长%", "当前档位",
-        "下一买入价", "下一卖出价", "每份份数", "每份金额",
+        "下一买入价", "下一卖出价", "每份份数", "每份金额", "说明",
     ]
     rows: list[dict] = []
     if diag is None or diag.empty or n <= 0 or rng <= 0:
         return pd.DataFrame(columns=cols)
     for r in diag.to_dict("records"):
-        price = r.get("price")
-        try:
-            price = float(price)
-        except Exception:
+        price = _price(r.get("price"))
+        if price is None:
             continue
-        if not price or math.isnan(price) or price <= 0:
-            continue
-        up_pct = _pct_or_none(r.get("grid_up_pct")) or rng
-        down_pct = _pct_or_none(r.get("grid_down_pct")) or rng
+        up_override = _pct_or_none(r.get("grid_up_pct"))
+        down_override = _pct_or_none(r.get("grid_down_pct"))
+        high = limit > 0 and price > limit
+        if high and not (up_override or down_override):
+            continue  # 高单价品种默认不参与网格（报告 §6 单独标注）
+        eff_n = min(n, 3) if high else n
+        note = "单价高，每格金额过大，仅参考" if high else ""
+        up_pct = up_override or rng
+        down_pct = down_override or rng
         base = float(base_cfg) if base_cfg else price
         low = base * (1.0 - down_pct / 100.0)
-        high = base * (1.0 + up_pct / 100.0)
-        span = high - low
-        step = span / n if n > 0 else 0.0
-        # 当前档位：0=下沿，n=上沿
+        high_p = base * (1.0 + up_pct / 100.0)
+        span = high_p - low
+        step = span / eff_n if eff_n > 0 else 0.0
+        # 当前档位：0=下沿，eff_n=上沿
         pos = int((price - low) // step) if step > 0 else 0
-        pos = max(0, min(n, pos))
+        pos = max(0, min(eff_n, pos))
         # 下一买入价 / 下一卖出价：以当前价为中心，取下方/上方最近一条网格线
         k_below = max(0, int(math.floor((price - low) / step)) if step > 0 else 0)
-        k_above = min(n, int(math.ceil((price - low) / step)) if step > 0 else n)
+        k_above = min(eff_n, int(math.ceil((price - low) / step)) if step > 0 else eff_n)
         buy_price = low + k_below * step
         if abs(buy_price - price) < 1e-9 and k_below > 0:
             buy_price = low + (k_below - 1) * step
         sell_price = low + k_above * step
-        if abs(sell_price - price) < 1e-9 and k_above < n:
+        if abs(sell_price - price) < 1e-9 and k_above < eff_n:
             sell_price = low + (k_above + 1) * step
         shares = r.get("shares")
         try:
             shares = float(shares) if shares is not None and not pd.isna(shares) else 0.0
         except Exception:
             shares = 0.0
-        lot = int(max(min_lot, math.floor(shares / n / min_lot) * min_lot)) if shares > 0 else min_lot
+        if high:
+            lot = min_lot
+        else:
+            lot = int(max(min_lot, math.floor(shares / eff_n / min_lot) * min_lot)) if shares > 0 else min_lot
         rows.append({
             "代码": r.get("code"),
             "名称": r.get("name"),
             "基准价": round(base, 3),
             "下沿": round(low, 3),
-            "上沿": round(high, 3),
+            "上沿": round(high_p, 3),
             "上沿%": round(up_pct, 2),
             "下沿%": round(down_pct, 2),
             "每格步长%": round(step / base * 100.0, 2),
-            "当前档位": f"{pos}/{n}",
+            "当前档位": f"{pos}/{eff_n}",
             "下一买入价": round(buy_price, 3),
             "下一卖出价": round(sell_price, 3),
             "每份份数": lot,
             "每份金额": round(lot * price, 0),
+            "说明": note,
         })
     return pd.DataFrame(rows)

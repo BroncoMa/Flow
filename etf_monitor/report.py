@@ -46,7 +46,14 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
     out: list[str] = []
     out.append(f"# ETF 核心卫星监控日报（{data_date}）\n")
     out.append("## 1. 数据日期与刷新时间\n")
-    out.append(f"- 数据日期：{data_date}")
+    snapshot_date = str(S.get_config("snapshot_date", "") or refresh_time[:10])
+    market_data_date = str(S.get_config("market_data_date", "") or data_date)
+    out.append(f"- 行情日期：{market_data_date}（最近交易日收盘价）")
+    out.append(f"- 快照日期：{snapshot_date}（本次刷新/持仓录入日）")
+    if snapshot_date != market_data_date:
+        out.append(f"- 口径提示：快照日期 {snapshot_date} 晚于行情日期 {market_data_date}，价格/盈亏/权重按行情日收盘计算，口径可能滞后")
+    else:
+        out.append("- 口径提示：快照日期与行情日期一致")
     out.append(f"- 刷新时间：{refresh_time}\n")
 
     out.append("## 2. 账户概况与组合体检\n")
@@ -65,15 +72,16 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
         )
     else:
         out.append("- 市场状态：数据缺失（刷新数据后生成）")
-    out.append(f"- 账户总资产：{total_assets:,.2f} 元")
+    out.append(f"- 账户总资产：{total_assets:,.2f} 元（录入值）")
     out.append(f"- 可用现金：{cash:,.2f} 元")
-    out.append(f"- 持仓市值：{total_mv:,.2f} 元")
+    out.append(f"- 持仓市值：{total_mv:,.2f} 元（最新持仓快照）")
     out.append(f"- 总仓位：{_fmt(position, 1, '%')}")
     ps = P.summarize(diag, total_assets, cash)
     out.append(
-        f"- 组合体检：持仓 {ps['count']} 只；现金比例 {_fmt(ps['cash_pct'], 1, '%')}；"
-        f"前三大集中度 {_fmt(ps['top3_pct'], 1, '%')}；重复配置 {ps['dup_pairs']} 对；"
-        f"浮动盈亏 {ps['pnl_amount']:,.2f} 元"
+        f"- 组合体检：持仓 {ps['held_count']} 只（以最新持仓快照为准）；现金比例 {_fmt(ps['cash_pct'], 1, '%')}"
+        + (f"（目标 {ps['target_cash_pct']:.1f}%）" if ps.get("target_cash_pct") else "")
+        + f"；前三大集中度 {_fmt(ps['top3_pct'], 1, '%')}；重复配置 {ps['dup_pairs']} 对；"
+        f"浮动盈亏 {ps['pnl_amount']:,.2f} 元（{_fmt(ps.get('pnl_pct'), 2, '%')}）"
     )
     out.append(
         f"- 再平衡规则：偏离目标权重 >{ps['deviation_pp']:.0f}pp 触发（P2/P3）；"
@@ -155,6 +163,16 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
 
     out.append(f"## 6. 网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC.GRID['levels']} 份，可配置）\n")
     grid_df = G.build_grid(diag)
+    excluded = G.high_price_excluded(diag)
+    if excluded:
+        ex_txt = "、".join(
+            f"{e['code']} {e['name']}（{e['price']:.2f} 元，一手 {e['lot_amount']:,.0f} 元）" for e in excluded
+        )
+        out.append(
+            f"> 已排除（单价 >{RC.GRID['max_price']:.0f} 元，一手金额 >1 万，默认不参与 ±{RC.GRID['range_pct']:.0f}%/{RC.GRID['levels']} 份网格，"
+            f"该品种单价高、网格不适用/需手工调整）：{ex_txt}"
+        )
+        out.append("")
     if grid_df.empty:
         out.append("（无）\n")
     else:
@@ -162,12 +180,12 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             r.get("代码"), r.get("名称"), _fmt(r.get("基准价"), 3), _fmt(r.get("下沿"), 3), _fmt(r.get("上沿"), 3),
             _fmt(r.get("上沿%"), 1, "%"), _fmt(r.get("下沿%"), 1, "%"),
             _fmt(r.get("每格步长%"), 2, "%"), r.get("当前档位"), _fmt(r.get("下一买入价"), 3),
-            _fmt(r.get("下一卖出价"), 3), r.get("每份份数"), _fmt(r.get("每份金额"), 0),
+            _fmt(r.get("下一卖出价"), 3), r.get("每份份数"), _fmt(r.get("每份金额"), 0), r.get("说明") or "—",
         ] for r in grid_df.to_dict("records")]
         out.append(_table(
             pd.DataFrame(g_rows),
             ["代码", "名称", "基准价", "下沿", "上沿", "上沿%", "下沿%", "每格步长%", "当前档位",
-             "下一买入价", "下一卖出价", "每份份数", "每份金额"],
+             "下一买入价", "下一卖出价", "每份份数", "每份金额", "说明"],
         ))
         out.append("")
     out.append("> 本报告由本地规则引擎生成，仅作为个人决策脚手架，不构成投资建议。")

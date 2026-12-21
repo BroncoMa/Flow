@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 本地缓存（行情/估值 Parquet，可重新拉取生成）
+data/cache/
+
+# 调试截图临时目录
+.screenshots/

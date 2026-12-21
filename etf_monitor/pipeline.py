@@ -301,6 +301,21 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
                 growth = nav_hist.set_index("date")["growth"].astype(float).dropna()
                 tracking_error = M.calc_tracking_error(growth, ih.set_index("date")["close"].astype(float))
         q = Q.evaluate(fund_scale, avg_amount_20d, tracking_error)
+        # 新基金 TE 备注：成立/数据窗口 < NEW_FUND_YEARS 年且质量因 TE 不达标时，提示 TE 参考意义有限
+        if tracking_error is not None and q.get("quality_grade") == RC.QUALITY_GRADES["fail"]:
+            nh = nav_hists.get(c)
+            if nh is not None and not nh.empty and "date" in nh.columns:
+                try:
+                    d0 = pd.to_datetime(nh["date"].min())
+                    d1 = pd.to_datetime(nh["date"].max())
+                    yrs = (d1 - d0).days / 365.25
+                    if yrs < RC.NEW_FUND_YEARS:
+                        notes.append(
+                            f"新基金（数据窗口约 {yrs:.1f} 年 / {len(nh)} 个交易日 <{RC.NEW_FUND_YEARS:.0f} 年），"
+                            f"TE {tracking_error:.3f}% 参考意义有限"
+                        )
+                except Exception:
+                    pass
         # 综合费率（管理费 + 托管费，%），用于重复配置取舍（权重 -> 估值 -> 费率）
         fee_rate = None
         mf = _parse_fee_pct(finfo.get("mgmt_fee"))
@@ -433,6 +448,9 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
     S.set_config("cash_available", cash or 0.0)
     S.set_config("market_state", json.dumps(market_state, ensure_ascii=False))
     S.set_config("last_refresh_at", datetime.now().isoformat(timespec="seconds"))
+    # 口径对账：快照日期（本次刷新/持仓录入日） vs 行情日期（最近交易日收盘）
+    S.set_config("snapshot_date", datetime.now().strftime("%Y-%m-%d"))
+    S.set_config("market_data_date", snapshot_date)
 
     return RefreshResult(
         diag=diag, signals=signals, warnings=list(ds.warnings), snapshot_date=snapshot_date,

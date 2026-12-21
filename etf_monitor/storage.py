@@ -10,6 +10,7 @@ from datetime import datetime
 import pandas as pd
 
 from . import config as C
+from . import rules_config as RC
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS instruments (
@@ -161,6 +162,39 @@ def init_db() -> None:
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
+    # 目标权重默认种子（仅首次；用户页面保存过的值不覆盖）
+    apply_target_seed()
+
+
+def apply_target_seed() -> bool:
+    """首次初始化目标权重种子（见 rules_config.TARGET_WEIGHTS_SEED / TARGET_CASH_SEED）。
+
+    - 用户页面保存过配置（targets_user_saved=1）→ 不覆盖；
+    - 任意标的目标权重 >0（视为已有用户配置）→ 不覆盖；
+    - 已应用过种子（target_seed_applied=1）→ 不重复；
+    返回是否写入了种子。
+    """
+    if str(get_config("targets_user_saved", "") or "") == "1":
+        return False
+    if str(get_config("target_seed_applied", "") or "") == "1":
+        return False
+    with _conn() as conn:
+        rows = conn.execute("SELECT code, target_weight FROM instruments").fetchall()
+        if not rows:
+            return False
+        if any((r[1] or 0) > 0 for r in rows):
+            # 已有目标权重（用户/历史配置），视为已配置，不覆盖
+            seeded = False
+        else:
+            now = datetime.now().isoformat(timespec="seconds")
+            for code, w in RC.TARGET_WEIGHTS_SEED.items():
+                conn.execute("UPDATE instruments SET target_weight=?, updated_at=? WHERE code=?",
+                             (float(w), now, code))
+            seeded = True
+    set_config("target_seed_applied", "1")
+    if seeded:
+        set_config("target_cash_pct", float(RC.TARGET_CASH_SEED))
+    return seeded
 
 
 # ---------------------------------------------------------------------------

@@ -193,18 +193,64 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
                 f"（{gone['code']} 已由 {assigned[gone['code']]['priority']} 处置）"
             )
             continue
+
+        # ---- 保护规则（不参与自动 P1 清仓）：人工保护名单 + 角色保护（成长矛不与宽基互清）----
+        protect_reasons: list[str] = []
+        if ca in RC.PROTECT_CODES or cb in RC.PROTECT_CODES:
+            protect_reasons.append(f"人工保护名单（{'/'.join(RC.PROTECT_CODES)}）")
+        a_g, b_g = ca in RC.ROLE_GROWTH, cb in RC.ROLE_GROWTH
+        a_b, b_b = ca in RC.ROLE_BROAD, cb in RC.ROLE_BROAD
+        if (a_g and b_b) or (b_g and a_b):
+            protect_reasons.append("角色保护（成长矛不与宽基互清）")
+        if protect_reasons:
+            for x, y in ((a, b), (b, a)):
+                keep_notes.setdefault(x["code"], []).append(
+                    f"与 {y.get('name')}({y['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → "
+                    f"{' + '.join(protect_reasons)}，跳过 P1，持有观察"
+                )
+            continue
+
         keep, drop, basis = _pick_keep(a, b, has_targets, has_holdings)
-        dropped.add(drop["code"])
+        dpnl = _num(drop.get("pnl_pct"))
         mv = mkt_value(drop)
-        put(
-            drop, "P1", "建议合并（清仓重复项）",
-            f"与 {keep.get('name')}({keep['code']}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置 → "
-            f"保留 {keep.get('name')}({keep['code']})，清仓 {drop.get('name')}({drop['code']})；依据：{basis}",
-            round(mv, 2) if mv else None, None,
-        )
-        keep_notes.setdefault(keep["code"], []).append(
-            f"与 {drop.get('name')}({drop['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → 保留本只，清仓 {drop['code']}（依据：{basis}）"
-        )
+        dropped.add(drop["code"])
+        # ---- 盈利止盈优先：重复项浮盈 >20% -> P5 止盈减半（不清仓）；浮盈 0~20% -> P1 重复+盈利止盈 ----
+        if dpnl is not None and dpnl > RC.PROFIT_TAKE_PCT:
+            sh = _num(drop.get("shares")) or 0.0
+            half = int(sh // 2 // 100 * 100) if sh >= 200 else int(sh // 2)
+            amt = round(half * (_num(drop.get("price")) or 0.0), 2) if half else None
+            reason = (
+                f"与 {keep.get('name')}({keep['code']}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置；"
+                f"浮盈 {dpnl:+.1f}% > {RC.PROFIT_TAKE_PCT:.0f}%，按「盈利止盈优先」处理：不清仓，"
+                f"建议止盈减半（约 {half:,} 份），保留 {keep.get('name')}({keep['code']})；依据：{basis}"
+            )
+            put(drop, "P5", "止盈减半（重复+盈利止盈）", reason, amt, half or None)
+            keep_notes.setdefault(keep["code"], []).append(
+                f"与 {drop.get('name')}({drop['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → "
+                f"{drop['code']} 浮盈 {dpnl:+.1f}% > {RC.PROFIT_TAKE_PCT:.0f}%，走 P5 止盈减半（不清仓），保留本只"
+            )
+        elif dpnl is not None and dpnl > 0:
+            put(
+                drop, "P1", "建议合并（重复+盈利止盈）",
+                f"与 {keep.get('name')}({keep['code']}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置；"
+                f"浮盈 {dpnl:+.1f}%（≤{RC.PROFIT_TAKE_PCT:.0f}%），按「重复+盈利止盈」处理 → "
+                f"保留 {keep.get('name')}({keep['code']})，止盈清仓 {drop.get('name')}({drop['code']})；依据：{basis}",
+                round(mv, 2) if mv else None, None,
+            )
+            keep_notes.setdefault(keep["code"], []).append(
+                f"与 {drop.get('name')}({drop['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → "
+                f"保留本只，止盈清仓 {drop['code']}（重复+盈利止盈，依据：{basis}）"
+            )
+        else:
+            put(
+                drop, "P1", "建议合并（清仓重复项）",
+                f"与 {keep.get('name')}({keep['code']}) 相关性 {corr:.2f} > {C.CORR_WARN}，属重复配置 → "
+                f"保留 {keep.get('name')}({keep['code']})，清仓 {drop.get('name')}({drop['code']})；依据：{basis}",
+                round(mv, 2) if mv else None, None,
+            )
+            keep_notes.setdefault(keep["code"], []).append(
+                f"与 {drop.get('name')}({drop['code']}) 相关性 {corr:.2f} > {C.CORR_WARN} → 保留本只，清仓 {drop['code']}（依据：{basis}）"
+            )
 
     # ---------------- P2 低配补仓 / P3 超配减仓 ----------------
     if has_holdings and has_targets:

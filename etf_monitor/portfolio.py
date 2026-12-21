@@ -6,6 +6,7 @@ import pandas as pd
 
 from . import config as C
 from . import rules_config as RC
+from . import storage as S
 
 
 def _num(v):
@@ -45,6 +46,15 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
                 break
             except Exception:
                 pass
+    pnl_amount = sum(_num(r.get("pnl_amount")) or 0.0 for r in rows)
+    cost_basis = mv - pnl_amount
+    # 目标现金比例（首次初始化种子 23%，可在 config 修改）
+    try:
+        target_cash_pct = float(S.get_config("target_cash_pct", 0.0) or 0.0)
+    except Exception:
+        target_cash_pct = 0.0
+    cash_pct = (c / total * 100.0) if total > 0 else None
+    reconciled = round(mv + c, 2)
     return {
         "rebalance_window": RC.in_rebalance_window(month),
         "rebalance_months": RC.REBALANCE["quarter_months"],
@@ -53,15 +63,19 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
         "cash": c,
         "market_value": mv,
         "position_pct": (mv / total * 100.0) if total > 0 else None,
-        "cash_pct": (c / total * 100.0) if total > 0 else None,
+        "cash_pct": cash_pct,
+        "target_cash_pct": target_cash_pct,
+        "cash_gap_pp": (cash_pct - target_cash_pct) if (cash_pct is not None and target_cash_pct > 0) else None,
         "count": len(rows),
         "held_count": sum(1 for r in rows if (_num(r.get("market_value")) or 0.0) > 0),
         "top3_pct": (sum(mvs[:3]) / mv * 100.0) if mv > 0 else None,
         "dup_pairs": len(pairs),
         "missing_count": len(missing),
         "target_sum": sum(_num(r.get("target_weight")) or 0.0 for r in rows),
-        "pnl_amount": sum(_num(r.get("pnl_amount")) or 0.0 for r in rows),
-        "pnl_pct": None,
+        "pnl_amount": pnl_amount,
+        "pnl_pct": (pnl_amount / cost_basis * 100.0) if cost_basis > 0 else None,
+        "reconciled_total": reconciled,
+        "total_gap": round(total - reconciled, 2),
     }
 
 
@@ -74,6 +88,15 @@ def health_alerts(s: dict) -> list[str]:
         alerts.append(f"总仓位 {pos:.1f}%（>90%）：接近满仓，回调时缺少补仓弹药")
     if cash_pct is not None and cash_pct < 10:
         alerts.append(f"现金比例 {cash_pct:.1f}%（<10%）：建议保留至少 10% 现金用于网格/补仓")
+    tgt_cash = s.get("target_cash_pct") or 0.0
+    if cash_pct is not None and tgt_cash > 0 and (tgt_cash - cash_pct) > 5:
+        alerts.append(f"现金比例 {cash_pct:.1f}% 低于目标 {tgt_cash:.1f}%（差 {cash_pct - tgt_cash:+.1f}pp）")
+    gap = s.get("total_gap")
+    if gap is not None and abs(gap) > 1:
+        alerts.append(
+            f"口径对账：账户总资产 {s.get('total_assets', 0):,.2f} 元 vs 持仓市值+现金 {s.get('reconciled_total', 0):,.2f} 元，"
+            f"差额 {gap:+,.2f} 元（组合体检的市值/盈亏/只数统一以最新持仓快照为准；差额来自行情日与快照日价格差异或录入差异）"
+        )
     if s.get("count", 0) > 8:
         alerts.append(f"持仓 {s['count']} 只（>8）：标的偏多，建议精简到 6~8 只")
     if s.get("top3_pct") is not None and s["top3_pct"] > 50:
