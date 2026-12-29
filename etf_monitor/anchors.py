@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from . import config as C
 from . import rules_config as RC
 
 # ---------------------------------------------------------------------------
@@ -52,7 +53,8 @@ ANCHOR_RULES: dict[str, dict] = {
     "513920": {
         "anchor_name": "股息率（直接锚）",
         "type": "dividend",
-        "params": {"low": 4.5, "high": 5.5},
+        # 阈值统一引用 config.div_thresholds(code)（港股红利专用口径见 config.DIV_YIELD_OVERRIDES）
+        "params": {},
         "actions": {"偏高": ("P4", "暂停买入/提示止盈")},
         "fallback_note": "降级为持有/观察，需补股息率数据源（可在配置表填写「股息率覆盖%」）",
         "aux_note": "数据来源：配置表「股息率覆盖%」手工值（港股红利指数无本地免费源）",
@@ -80,10 +82,12 @@ ANCHOR_RULES: dict[str, dict] = {
         "fallback_note": "固定为现金管理",
     },
     "518680": {
-        "anchor_name": "金价（美元/盎司）",
+        "anchor_name": "金价历史分位（主锚）+ 绝对价位（辅助）",
         "type": "gold",
-        "params": {"low": 3500.0, "high": 4500.0, "real_rate": 2.0},
-        "actions": {"偏高": ("P4", "暂停买入/提示止盈"), "压制": ("P4", "暂停买入/等待")},
+        # 主判据为历史分位（相对口径）；绝对价位非平稳，仅作辅助参考，不作买卖触发
+        "params": {"pct_high": 80.0, "pct_low": 20.0,
+                   "ref_low": 3500.0, "ref_high": 4500.0, "real_rate": 2.0},
+        "actions": {"偏高": ("P4", "暂停买入/提示止盈")},
         "fallback_note": "规则待定，持有/观察",
         "aux_note": "辅锚 10Y 实际利率 + 美元指数：待补数据源（免费源不可得）",
     },
@@ -116,7 +120,13 @@ def _eval_qdii_premium(rule: dict, ctx: dict) -> dict:
     level = tier["level"] if tier else RC.PREMIUM_NORMAL_LEVEL
     gate = RC.QDII_BUY_GATE
     lo, hi = gate["ideal_min"], gate["ideal_max"]
-    if prem > gate["allow_max"]:
+    # 有滚动溢价分位时，采用分层买入闸门（溢价 + 净值MA20 + RSI14 三重确认）
+    if ctx.get("premium_q20_1y") is not None:
+        from . import rules as R
+        allowed, gate_txt = R.qdii_buy_gate_verdict(ctx)
+        action_key = "分批买入" if allowed else "暂停买入"
+        gate_txt = f"分层买入闸门：{gate_txt}"
+    elif prem > gate["allow_max"]:
         gate_txt = f"买入闸门：暂停买入（需回落至 ≤{gate['allow_max']:.0f}%，理想 {lo:.0f}%~{hi:.0f}%）"
         action_key = "暂停买入"
     elif lo <= prem <= hi:
@@ -128,9 +138,11 @@ def _eval_qdii_premium(rule: dict, ctx: dict) -> dict:
             f"每批 ≤ 计划金额 1/{gate['batches']}，不宜一次性满仓"
         )
         action_key = "分批买入"
+    basis = ctx.get("premium_basis")
+    basis_txt = "（汇率+指数实时估算IOPV）" if basis == "iopv_est" else "（滞后净值口径）" if basis == "nav_lag" else ""
     return {
         "anchor_value": val,
-        "anchor_judge": f"溢价率 {prem:.2f}% → {level}；{gate_txt}；{aux}",
+        "anchor_judge": f"溢价率 {prem:.2f}%{basis_txt} → {level}；{gate_txt}；{aux}",
         "anchor_state": "已配置", "anchor_tag": level, "anchor_action_key": action_key,
     }
 
@@ -140,26 +152,29 @@ def _eval_missing(rule: dict, ctx: dict) -> dict:
 
 
 def _eval_dividend(rule: dict, ctx: dict) -> dict:
+    """红利类股息率锚：阈值统一取 config.div_thresholds(code)（不再在 anchors 内硬编码）。"""
     div = ctx.get("div_yield")
-    p = rule["params"]
+    low, high = C.div_thresholds(str(ctx.get("_code") or ""))
     if div is None:
         return _fallback(rule)
     val = f"{div:.2f}%"
-    if div > p["high"]:
+    if div >= low:
         return {
             "anchor_value": val,
-            "anchor_judge": f"股息率 {div:.2f}% > {p['high']}% → 低估/可持有",
+            "anchor_judge": f"股息率 {div:.2f}% ≥ {low:.1f}% → 低估/可持有"
+                            + (f"（{C.DIV_YIELD_OVERRIDES[str(ctx.get('_code'))]['reason']}）"
+                               if str(ctx.get("_code")) in C.DIV_YIELD_OVERRIDES else ""),
             "anchor_state": "已配置", "anchor_tag": "低估", "anchor_action_key": None,
         }
-    if div >= p["low"]:
+    if div >= high:
         return {
             "anchor_value": val,
-            "anchor_judge": f"股息率 {div:.2f}% 处于 {p['low']}%~{p['high']}% → 合理",
+            "anchor_judge": f"股息率 {div:.2f}% 处于 {high:.1f}%~{low:.1f}% → 合理",
             "anchor_state": "已配置", "anchor_tag": "合理", "anchor_action_key": None,
         }
     return {
         "anchor_value": val,
-        "anchor_judge": f"股息率 {div:.2f}% < {p['low']}% → 偏高",
+        "anchor_judge": f"股息率 {div:.2f}% < {high:.1f}% → 偏高",
         "anchor_state": "已配置", "anchor_tag": "偏高", "anchor_action_key": "偏高",
     }
 
@@ -226,27 +241,46 @@ def _eval_cash(rule: dict, ctx: dict) -> dict:
 
 
 def _eval_gold(rule: dict, ctx: dict) -> dict:
+    """黄金锚：优先用历史分位（相对口径，平稳）；绝对价位仅辅助，不作买卖触发。"""
     gold = ctx.get("gold")
     p = rule["params"]
     if not gold or gold.get("price") is None:
         return _fallback(rule, value="数据缺失", state="降级")
-    price = gold["price"]
-    val = f"{price:,.0f} 美元/盎司（{gold.get('date', '')}）"
-    if price < p["low"]:
+    price = float(gold["price"])
+    abs_txt = f"{price:,.0f} 美元/盎司（{gold.get('date', '')}）"
+    pct = gold.get("pct_3y")
+    if pct is None:
         return {
-            "anchor_value": val,
-            "anchor_judge": f"金价 {price:,.0f} < {p['low']:,.0f} → 可关注；{rule.get('aux_note', '')}",
-            "anchor_state": "已配置", "anchor_tag": "可关注", "anchor_action_key": None,
+            "anchor_value": f"{abs_txt}；历史分位数据缺失",
+            "anchor_judge": "金价历史分位数据缺失；绝对价位非平稳，仅供参考，不作买卖触发",
+            "anchor_state": "降级", "anchor_tag": "降级", "anchor_action_key": None,
         }
-    if price > p["high"]:
+    pct = float(pct)
+    val = f"{abs_txt}；近3年分位 {pct:.1f}%（绝对价位非平稳，仅供参考）"
+    au_chg, au_vr = ctx.get("au_daily_chg_pct"), ctx.get("au_volume_ratio")
+    au_txt = ""
+    if au_chg is not None:
+        au_txt = (
+            f"；AU0({ctx.get('au_date') or '—'}) 日变动 {float(au_chg):+.2f}%"
+            + (f"、量比 {float(au_vr):.2f}" if au_vr is not None else "")
+            + ("、企稳确认" if ctx.get("au_stabilized") else "、未企稳")
+            + ("、⚠放量下跌" if ctx.get("au_big_drop_volume") else "")
+        )
+    if pct > p["pct_high"]:
         return {
             "anchor_value": val,
-            "anchor_judge": f"金价 {price:,.0f} > {p['high']:,.0f} → 偏高",
+            "anchor_judge": f"金价近3年分位 {pct:.1f}% > {p['pct_high']:.0f}% → 偏高（绝对价位非平稳，仅供参考）；{rule.get('aux_note', '')}{au_txt}",
             "anchor_state": "已配置", "anchor_tag": "偏高", "anchor_action_key": "偏高",
+        }
+    if pct < p["pct_low"]:
+        return {
+            "anchor_value": val,
+            "anchor_judge": f"金价近3年分位 {pct:.1f}% < {p['pct_low']:.0f}% → 可关注（绝对价位非平稳，仅供参考）；{rule.get('aux_note', '')}{au_txt}",
+            "anchor_state": "已配置", "anchor_tag": "可关注", "anchor_action_key": None,
         }
     return {
         "anchor_value": val,
-        "anchor_judge": f"金价 {price:,.0f} 处于 {p['low']:,.0f}~{p['high']:,.0f} 中性区间；{rule.get('aux_note', '')}",
+        "anchor_judge": f"金价近3年分位 {pct:.1f}% 处于 {p['pct_low']:.0f}%~{p['pct_high']:.0f}% → 中性（绝对价位非平稳，仅供参考）；{rule.get('aux_note', '')}{au_txt}",
         "anchor_state": "已配置", "anchor_tag": "中性", "anchor_action_key": None,
     }
 
@@ -271,6 +305,8 @@ def evaluate(code: str, ctx: dict) -> dict | None:
     rule = ANCHOR_RULES.get(code)
     if not rule:
         return None
+    ctx = dict(ctx or {})
+    ctx["_code"] = str(code)
     res = _EVALUATORS[rule["type"]](rule, ctx)
     action_key = res.get("anchor_action_key")
     pri, act = rule.get("actions", {}).get(action_key, (None, None)) if action_key else (None, None)

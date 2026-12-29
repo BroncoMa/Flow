@@ -35,7 +35,15 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
         corr = _num(r.get("dup_corr"))
         if dc and corr is not None and corr > C.CORR_WARN:
             pairs.add(tuple(sorted((str(r["code"]), str(dc)))))
-    missing = [r for r in rows if r.get("status_tag") == "数据缺失"]
+    missing_value = [r for r in rows if r.get("status_tag") == "数据缺失"]
+    degraded = [r for r in rows if str(r.get("anchor_state") or "") == "降级"]
+    # 缺失统计口径：关键估值数据缺失 与 主锚降级 取并集（去重按代码）
+    missing_codes = sorted({
+        str(r.get("code")) for r in rows
+        if r.get("status_tag") == "数据缺失" or str(r.get("anchor_state") or "") == "降级"
+    })
+    missing_value_codes = sorted({str(r.get("code")) for r in missing_value})
+    degraded_codes = sorted({str(r.get("code")) for r in degraded})
     # 季度再平衡窗口：按快照日期（数据日期）所在月份判断
     month = None
     for r in rows:
@@ -70,7 +78,12 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
         "held_count": sum(1 for r in rows if (_num(r.get("market_value")) or 0.0) > 0),
         "top3_pct": (sum(mvs[:3]) / mv * 100.0) if mv > 0 else None,
         "dup_pairs": len(pairs),
-        "missing_count": len(missing),
+        "missing_count": len(missing_codes),
+        "missing_codes": missing_codes,
+        "missing_value_count": len(missing_value_codes),
+        "missing_value_codes": missing_value_codes,
+        "degraded_count": len(degraded_codes),
+        "degraded_codes": degraded_codes,
         "target_sum": sum(_num(r.get("target_weight")) or 0.0 for r in rows),
         "pnl_amount": pnl_amount,
         "pnl_pct": (pnl_amount / cost_basis * 100.0) if cost_basis > 0 else None,
@@ -110,6 +123,14 @@ def health_alerts(s: dict) -> list[str]:
         )
     if (s.get("target_sum") or 0.0) <= 0:
         alerts.append("未设置目标权重：无法生成补仓/减仓（P2/P3）建议")
-    if s.get("missing_count", 0) > 0:
-        alerts.append(f"{s['missing_count']} 只标的关键估值数据缺失（状态「数据缺失」），不据此推断贵贱")
+    if s.get("missing_value_count", 0) > 0:
+        alerts.append(
+            f"{s['missing_value_count']} 只标的关键估值数据缺失（状态「数据缺失」），不据此推断贵贱："
+            + "、".join(s.get("missing_value_codes") or [])
+        )
+    if s.get("degraded_count", 0) > 0:
+        alerts.append(
+            f"{s['degraded_count']} 只标的主锚降级，使用替代锚/需人工确认："
+            + "、".join(s.get("degraded_codes") or [])
+        )
     return alerts

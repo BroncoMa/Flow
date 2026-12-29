@@ -95,18 +95,19 @@ def test_sync_batches_idempotent(tmp_db):
 def test_report_includes_batch_status(base_diag, tmp_db):
     """报告 §2 显示进行中批次统计；§4 每条建议带批次状态。"""
     sigs = R.build_signals(base_diag, CASH, TOTAL_ASSETS, True, True, rebalance_window=True)
-    assert S.sync_batches(sigs, "2026-12-18") == 6  # P0/P1/P3×3/P5
+    # P1 159866 + P3×3 + P5 515070；561380 止损降级 P4 不建批次
+    assert S.sync_batches(sigs, "2026-12-18") == 5
     batches = S.list_batches()
     bid = int(batches[batches["action_type"] == "P3减仓"].iloc[0]["id"])
     S.mark_batch_executed(bid, price=113.363)
 
     stats = S.batch_stats()
-    assert stats["active_count"] == 5
+    assert stats["active_count"] == 4
     assert stats["done_count"] == 1
     assert stats["executed_amount"] > 0
 
     md = RP.build_markdown(base_diag, sigs, TOTAL_ASSETS, CASH, [])
-    assert "批次跟踪：进行中批次 5 条" in md
+    assert "批次跟踪：进行中批次 4 条" in md
     assert "累计已执行金额" in md
     sec4 = md.split("## 4.")[1].split("## 5.")[0]
     assert sec4.count("批次：") >= len(sigs)

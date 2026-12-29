@@ -398,6 +398,7 @@ with left:
         "code", "name", "type_label", "price", "market_value", "pnl_pct", "current_weight", "target_weight", "deviation",
         "pe", "pe_pct", "dividend_yield", "erp", "erp_pct", "max_drawdown_250d", "rsi6",
         "corr_60d", "corr_250d", "premium_rate", "premium_grade", "anchor_name", "anchor_value", "anchor_judge",
+        "anchor_state",
         "fund_scale", "avg_amount_20d", "tracking_error", "tracking_difference",
         "quality_grade", "fee_rate", "fee_tip",
         "status_tag", "tags_str", "data_date",
@@ -445,6 +446,7 @@ with left:
             "anchor_name": st.column_config.TextColumn("替代锚名称", width="medium"),
             "anchor_value": st.column_config.TextColumn("替代锚数值", width="medium"),
             "anchor_judge": st.column_config.TextColumn("替代锚判断", width="large"),
+            "anchor_state": st.column_config.TextColumn("替代锚状态", width="small"),
             "fund_scale": st.column_config.NumberColumn("规模(亿)", format="%.1f"),
             "avg_amount_20d": st.column_config.NumberColumn("20日均成交额(亿)", format="%.2f"),
             "tracking_error": st.column_config.NumberColumn("跟踪误差%", format="%.3f"),
@@ -497,11 +499,16 @@ with st.expander(f"网格参考（基准价 ±{RC.GRID['range_pct']:.0f}% · {RC
     g1, g2, g3 = st.columns([1.0, 1.0, 3.0])
     grid_range = g1.number_input("基准价 ±%", min_value=5.0, max_value=50.0, value=float(RC.GRID["range_pct"]), step=1.0, key="grid_range")
     grid_levels = g2.number_input("份数（格数）", min_value=2, max_value=50, value=int(RC.GRID["levels"]), step=1, key="grid_levels")
+    reset_base = g3.button("重置网格基准（按最新价重设）", key="grid_reset_base")
+    bases = G.resolve_base_prices(diag, reset=reset_base)
+    if reset_base:
+        st.success("网格基准价已按最新价重置；之后刷新不再自动漂移。")
     g3.caption(
-        f"基准价默认取各标的最新价；每份份数 = 持仓份数 ÷ {int(grid_levels)}（向下取整到 100 份，最低 100 份）。"
+        f"基准价已固化（首次启用写入配置，之后不随行情漂移；需点左侧按钮显式重置）。"
+        f"每份份数 = 持仓份数 ÷ {int(grid_levels)}（向下取整到 100 份，最低 100 份）。"
         "单只可在配置表填写「网格上沿%/网格下沿%」覆盖全局（如创业板/科创 8%、红利/500 5%，0=继承）。仅生成参考价位，不自动生成买卖指令。"
     )
-    grid_df = G.build_grid(diag, range_pct=grid_range, levels=grid_levels)
+    grid_df = G.build_grid(diag, range_pct=grid_range, levels=grid_levels, bases=bases)
     excluded = G.high_price_excluded(diag)
     if excluded:
         ex_txt = "、".join(f"{e['code']} {e['name']}（{e['price']:.2f} 元，一手 {e['lot_amount']:,.0f} 元）" for e in excluded)

@@ -1,4 +1,4 @@
-"""网格参考测试：高单价排除、单只覆盖与仅参考标注。"""
+"""网格参考测试：高单价排除、单只覆盖、基准价固化与重置。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def _diag() -> pd.DataFrame:
     ])
 
 
-def test_grid_exclude():
+def test_grid_exclude(tmp_db):
     """单价>10 元的 511130/511360 不出现在网格表，并列入排除说明。"""
     d = _diag()
     g = G.build_grid(d)
@@ -32,7 +32,7 @@ def test_grid_exclude():
     assert row["当前档位"].endswith("/10")
 
 
-def test_grid_override_and_high_price_override():
+def test_grid_override_and_high_price_override(tmp_db):
     """单只覆盖生效（创业板 8%）；高单价手填覆盖时保留但 levels=3 并标注仅参考。"""
     g = G.build_grid(_diag())
     r = g[g["代码"] == "159915"].iloc[0]
@@ -49,3 +49,39 @@ def test_grid_override_and_high_price_override():
     assert g2.iloc[0]["当前档位"].endswith("/3")
     assert "仅参考" in str(g2.iloc[0]["说明"])
     assert G.high_price_excluded(d2) == []
+
+
+def test_grid_base_price_locked(tmp_db):
+    """基准价固化：行情价变化后档位不变；显式重置后才更新。"""
+    d1 = pd.DataFrame([{"code": "510300", "name": "沪深300ETF华泰", "price": 4.078, "shares": 3800}])
+    g1 = G.build_grid(d1)
+    base1 = float(g1.iloc[0]["基准价"])
+    up1 = float(g1.iloc[0]["上沿"])
+    assert g1.iloc[0]["锁定"] == "否"
+    assert g1.iloc[0]["基准设定日"] != "—"
+
+    d2 = d1.copy()
+    d2.loc[0, "price"] = 4.5
+    g2 = G.build_grid(d2)
+    assert float(g2.iloc[0]["基准价"]) == base1          # 基准不随最新价漂移
+    assert float(g2.iloc[0]["上沿"]) == up1
+    assert g2.iloc[0]["锁定"] == "是"
+
+    # 显式重置：基准更新为最新价
+    bases = G.resolve_base_prices(d2, reset=True)
+    g3 = G.build_grid(d2, bases=bases)
+    assert abs(float(g3.iloc[0]["基准价"]) - 4.5) < 1e-9
+    assert g3.iloc[0]["锁定"] == "否"
+
+
+def test_grid_filled_levels_skip(tmp_db):
+    """已成交档位跳过：下一买入价不重复提示同一格。"""
+    d0 = pd.DataFrame([{"code": "510300", "name": "沪深300ETF华泰", "price": 4.0, "shares": 3800}])
+    G.build_grid(d0)  # 固化基准 4.00
+    d = pd.DataFrame([{"code": "510300", "name": "沪深300ETF华泰", "price": 3.97, "shares": 3800}])
+    row = G.build_grid(d).iloc[0]
+    low, up = float(row["下沿"]), float(row["上沿"])
+    step = (up - low) / 10.0
+    k = int((3.97 - low) // step)
+    g1 = G.build_grid(d, filled={"510300": [k]})
+    assert float(g1.iloc[0]["下一买入价"]) < float(row["下一买入价"])

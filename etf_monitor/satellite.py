@@ -1,10 +1,12 @@
 """卫星轮动参考（独立 P7 分支：小仓位、强规则、慢频率，不覆盖核心仓 P0–P6）。
 
 - 候选池 = satellite_pool 中未持仓 + 当前持仓中 pool_type=satellite 的标的
-- 入场（至少满足 entry_min_conditions 条）：
-    a) PE/PB 历史分位 < pe_pct_entry
-    b) 20日均成交额 >= liquidity_min_amount_yi
-    c) 近60日相对沪深300超额 > 0 或 20日涨幅排名前 top_n_trend（二选一）
+- 入场：
+    * 流动性硬门槛（必过，不满足直接排除）：20日均成交额 >= liquidity_min_amount_yi
+    * alpha 条件（需至少满足 entry_min_conditions 条，默认 2 即两条都要）：
+        a) PE/PB 历史分位 < pe_pct_entry
+        b) 近60日相对沪深300超额 > 0 或 20日涨幅排名前 top_n_trend（二选一）
+  成交额不再与估值/趋势混算，避免高估值行业 ETF 仅凭流动性+短期动量入场。
 - 出场（任一触发）：
     a) 估值分位 > pe_pct_exit -> 止盈
     b) 跌破20日均线 或 20日涨幅 <= ret20_exit_pct -> 止损
@@ -91,10 +93,15 @@ def _row_base(r: dict) -> dict:
 
 def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
              total_assets: float, pool_codes: list[str] | None = None,
-             cfg: dict | None = None) -> dict:
-    """计算卫星轮动参考（P7）。返回结构化结果（可直接 JSON 序列化存 config）。"""
+             cfg: dict | None = None, cash: float | None = None) -> dict:
+    """计算卫星轮动参考（P7）。返回结构化结果（可直接 JSON 序列化存 config）。
+
+    cash: 当前可用现金。给定后，入场建议总额不超过可用现金（不假设未执行的卖出已成交），
+    现金不足以买入 1 手时明确标注「暂缓入场」；None 时保持旧行为（仅校验仓位上限）。
+    """
     cfg = dict(RC.SATELLITE_ROTATION if cfg is None else cfg)
     total = _num(total_assets) or 0.0
+    avail_cash = max(_num(cash) or 0.0, 0.0) if cash is not None else None
     pool_codes = [str(c) for c in (pool_codes if pool_codes is not None else [])]
 
     # 合并候选池：未持仓（candidates）+ 持仓中 pool_type=satellite 的标的
@@ -151,6 +158,7 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
     for r in rows:
         val_pct = r["pe_pct"] if r["pe_pct"] is not None else r["pb_pct"]
         a_ok = val_pct is not None and val_pct < float(cfg["pe_pct_entry"])
+        # 成交额是流动性硬门槛（不满足直接排除），不与估值/趋势混算成 alpha 条件
         b_ok = r["avg_amount_20d"] is not None and r["avg_amount_20d"] >= float(cfg["liquidity_min_amount_yi"])
         rank = rank_map.get(r["code"])
         c_ok = (r["excess_60d"] is not None and r["excess_60d"] > 0) or (
@@ -160,7 +168,13 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
         r["entry_conditions"] = {
             "估值分位": a_ok, "20日均成交额": b_ok, "趋势确认": c_ok,
         }
-        r["entry_count"] = int(a_ok) + int(b_ok) + int(c_ok)
+        # entry_count 只统计 alpha 条件（估值 + 趋势）；成交额单列为硬门槛
+        alpha_count = int(a_ok) + int(c_ok)
+        min_cond = int(cfg["entry_min_conditions"])
+        r["entry_count"] = alpha_count
+        r["liquidity_gate"] = b_ok
+        r["entry_ok"] = bool(b_ok and alpha_count >= min_cond)
+        r["single_side"] = bool(b_ok and alpha_count == 1 and min_cond >= 2)
 
         exits: list[str] = []
         if r["held"]:
@@ -183,19 +197,29 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
             stop_like = any(x.startswith("止损") for x in exits)
             val_like = any(x.startswith("估值止盈") for x in exits)
             profit_like = any(x.startswith("止盈半仓") for x in exits)
-            if stop_like:
-                action, kind = "止损（卫星调出）", "exit_stop"
-                sh = r["shares"]
-            elif val_like:
+            half_sh = (int(r["shares"] // 2 // 100 * 100) if r["shares"] >= 200
+                       else int(r["shares"] // 2))
+            # 大幅浮盈 + 趋势破位：按「锁定收益」处理，止盈半仓而非全仓止损，
+            # 避免动作叫「止损」、理由却写「止盈半仓」且份数不一致。
+            if val_like:
                 action, kind = "止盈（估值分位过高）", "exit_valuation"
                 sh = r["shares"]
+                reason = "；".join(exits)
+            elif profit_like and stop_like:
+                action, kind = "止盈半仓（趋势破位，锁定收益）", "exit_profit_trend"
+                sh = half_sh
+                reason = "；".join(exits) + "；浮盈已超过止盈线，按半仓锁定收益，不清仓"
+            elif stop_like:
+                action, kind = "止损（卫星调出）", "exit_stop"
+                sh = r["shares"]
+                reason = "；".join(exits)
             else:
                 action, kind = "止盈半仓（浮盈>20%）", "exit_profit"
-                sh = int(r["shares"] // 2 // 100 * 100) if r["shares"] >= 200 else int(r["shares"] // 2)
+                sh = half_sh
+                reason = "；".join(exits)
             amt = round(sh * r["price"], 2) if (sh and r["price"]) else None
-            add_signal(r, action, "；".join(exits) + f"（卫星仓浮盈 {r['pnl_pct'] if r['pnl_pct'] is not None else '—'}%）"
-                       if profit_like else "；".join(exits), amt, sh, kind)
-        elif (not r["held"]) and r["entry_count"] >= int(cfg["entry_min_conditions"]):
+            add_signal(r, action, reason, amt, sh, kind)
+        elif (not r["held"]) and r.get("entry_ok"):
             entry_candidates.append(r)
 
     # 1.5) 入场候选按条件数/20日排名/超额排序，逐个分配剩余卫星总仓预算（总仓 ≤15%，单行业 ≤5%）
@@ -205,37 +229,78 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
     )
     used_total_weight = sat_total_weight
     used_ind_weight = dict(ind_weight)
+    used_entry_cash = 0.0
     for r in entry_candidates:
         rem_total_amt = max(max_total - used_total_weight, 0.0) / 100.0 * total
         ind_now = used_ind_weight.get(r["industry"], 0.0)
         rem_ind_amt = max(max_ind - ind_now, 0.0) / 100.0 * total
+        rem_cash_amt = (max(avail_cash - used_entry_cash, 0.0)
+                        if avail_cash is not None else None)
         amt = min(rem_total_amt, rem_ind_amt)
-        cond_txt = "、".join(k for k, v in r["entry_conditions"].items() if v)
+        if rem_cash_amt is not None:
+            amt = min(amt, rem_cash_amt)
+        cond_txt = "、".join(
+            k for k, v in r["entry_conditions"].items() if v and k != "20日均成交额"
+        )
         val_pct = r["pe_pct"] if r["pe_pct"] is not None else r["pb_pct"]
+        lot_amt = (r["price"] or 0.0) * 100.0
         sh = int(amt // (r["price"] * 100) * 100) if (r["price"] and r["price"] > 0) else 0
-        # 剩余预算不足 0.5pp 视为已达上限，避免碎仓
+        # 剩余预算不足 0.5pp 视为已达上限，避免碎仓；现金不足 1 手时明确暂缓
         if (amt > 0 and sh > 0 and total > 0
                 and (max_total - used_total_weight) >= 0.5 and (max_ind - ind_now) >= 0.5):
             actual = round(sh * r["price"], 2)
             reason = (
-                f"入场条件满足 {r['entry_count']} 条（{cond_txt}）；"
+                f"流动性硬门槛通过（20日均成交额 {r['avg_amount_20d']:.2f}亿 ≥ {float(cfg['liquidity_min_amount_yi']):.2f}亿），"
+                f"alpha 条件满足 {r['entry_count']}/{int(cfg['entry_min_conditions'])} 条（{cond_txt}）；"
                 f"估值分位 {val_pct if val_pct is not None else '数据缺失'}，"
-                f"20日均成交额 {r['avg_amount_20d'] if r['avg_amount_20d'] is not None else '数据缺失'}亿，"
                 f"20日涨幅 {r['ret_20d'] if r['ret_20d'] is not None else '数据缺失'}%，"
                 f"60日超额 {r['excess_60d'] if r['excess_60d'] is not None else '数据缺失'}pp；"
                 f"仓位约束：卫星总仓 {used_total_weight:.1f}%/{max_total:.0f}%，{r['industry']}行业 {ind_now:.1f}%/{max_ind:.0f}%"
             )
+            if rem_cash_amt is not None:
+                reason += f"；可用现金约束：总额 {avail_cash:,.0f} 元，本次入场前剩余 {rem_cash_amt:,.0f} 元"
             add_signal(r, "卫星候选（入场）", reason, actual, sh, "entry")
+            used_entry_cash += actual
             add_w = actual / total * 100.0 if total > 0 else 0.0
             used_total_weight += add_w
             used_ind_weight[r["industry"]] = round(used_ind_weight.get(r["industry"], 0.0) + add_w, 2)
         else:
+            cash_short = (rem_cash_amt is not None and rem_cash_amt < lot_amt)
+            if cash_short:
+                blocked = (
+                    f"可用现金 {rem_cash_amt:,.0f} 元（初始 {avail_cash:,.0f} 元）不足买入 1 手"
+                    f"（约 {lot_amt:,.0f} 元），不新增买入（不假设尚未执行的卖出已成交）"
+                )
+            else:
+                blocked = (
+                    f"卫星总仓 {used_total_weight:.1f}%/{max_total:.0f}% "
+                    f"或 {r['industry']} 行业 {ind_now:.1f}%/{max_ind:.0f}% 已达上限，不新增买入"
+                )
             add_signal(
                 r, "卫星候选（暂缓入场）",
-                f"入场条件满足 {r['entry_count']} 条（{cond_txt}），但卫星总仓 {used_total_weight:.1f}%/{max_total:.0f}% "
-                f"或 {r['industry']} 行业 {ind_now:.1f}%/{max_ind:.0f}% 已达上限，不新增买入",
-                None, None, "entry_blocked",
+                f"alpha 条件满足 {r['entry_count']}/{int(cfg['entry_min_conditions'])} 条（{cond_txt}），但{blocked}",
+                None, None, "entry_blocked_cash" if cash_short else "entry_blocked",
             )
+
+    # 1.6) 未通过门槛的显式说明（流动性硬门槛 / 单边信号 / 数据缺失，不做乐观推断）
+    for r in rows:
+        if r["held"] or r["code"] in assigned:
+            continue
+        if r.get("entry_ok") or not r.get("entry_count"):
+            continue
+        if r["avg_amount_20d"] is None:
+            why = "20日均成交额数据缺失，流动性硬门槛无法确认，不入场（不推断）"
+        elif not r.get("liquidity_gate"):
+            why = (
+                f"20日均成交额 {r['avg_amount_20d']:.2f}亿 < 硬门槛 "
+                f"{float(cfg['liquidity_min_amount_yi']):.2f}亿，流动性不达标，直接排除"
+            )
+        else:
+            why = (
+                f"估值/趋势仅满足 1 条（单边信号），按「估值+趋势」双条件门槛不入场"
+                f"（alpha 条件 {r['entry_count']}/{int(cfg['entry_min_conditions'])}）"
+            )
+        add_signal(r, "卫星候选（未通过门槛）", why, None, None, "entry_rejected")
 
     # 2) 仓位超限：总仓 > 上限 或 单行业 > 上限 -> 减至上限（仅对尚未分配 P7 的持仓标的）
     if total > 0 and held_rows:
@@ -294,6 +359,8 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
             "avg_amount_20d": r["avg_amount_20d"], "ret_20d": r["ret_20d"], "ret_60d": r["ret_60d"],
             "excess_60d": r["excess_60d"], "above_ma20": r["above_ma20"],
             "rank_ret20": r.get("rank_ret20"), "entry_count": r["entry_count"],
+            "liquidity_gate": r.get("liquidity_gate"), "entry_ok": r.get("entry_ok"),
+            "single_side": r.get("single_side"),
             "entry_conditions": r["entry_conditions"], "exit_reasons": r["exit_reasons"],
         })
 
@@ -309,6 +376,8 @@ def evaluate(diag: pd.DataFrame | None, candidates: pd.DataFrame | None,
         "total_weight_pct": sat_total_weight,
         "total_limit_pct": max_total,
         "single_industry_limit_pct": max_ind,
+        "cash_available": avail_cash,
+        "entry_cash_used": round(used_entry_cash, 2),
         "industry_exposure": industry_rows,
         "rows": rows_out,
         "signals": signals,

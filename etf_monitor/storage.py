@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     fee_rate REAL,
     fee_tip TEXT,
     stop_loss INTEGER,
+    stop_soft INTEGER,
     grid_up_pct REAL,
     grid_down_pct REAL,
     status_tag TEXT,
@@ -101,6 +102,26 @@ CREATE TABLE IF NOT EXISTS snapshots (
     excess_60d REAL,
     above_ma20 INTEGER,
     pool_type TEXT,
+    rsi14 REAL,
+    rsi14_rebound INTEGER,
+    nav_ma20 REAL,
+    nav_ma20_slope_pct REAL,
+    ma50 REAL,
+    low_60d REAL,
+    premium_q20_1y REAL,
+    premium_rank_1y REAL,
+    fx_code TEXT,
+    fx_rate REAL,
+    fx_date TEXT,
+    fx_ret_pct REAL,
+    index_ret_pct REAL,
+    iopv_est REAL,
+    iopv_date TEXT,
+    premium_basis TEXT,
+    premium_lag REAL,
+    premium_iopv REAL,
+    subscribe_status TEXT,
+    redeem_status TEXT,
     PRIMARY KEY (date, code)
 );
 CREATE TABLE IF NOT EXISTS signals (
@@ -170,10 +191,35 @@ def init_db() -> None:
             ("quality_grade", "TEXT"), ("quality_note", "TEXT"),
             ("fee_rate", "REAL"), ("fee_tip", "TEXT"),
             ("rsi6", "REAL"), ("premium_grade", "TEXT"),
-            ("stop_loss", "INTEGER"),
+            ("stop_loss", "INTEGER"), ("stop_soft", "INTEGER"),
             ("grid_up_pct", "REAL"), ("grid_down_pct", "REAL"),
             ("ret_20d", "REAL"), ("ret_60d", "REAL"), ("excess_60d", "REAL"),
             ("above_ma20", "INTEGER"), ("pool_type", "TEXT"),
+            ("rsi14", "REAL"), ("rsi14_rebound", "INTEGER"), ("nav_ma20", "REAL"),
+            ("nav_ma20_slope_pct", "REAL"), ("ma50", "REAL"), ("low_60d", "REAL"),
+            ("rsi14_prev", "REAL"), ("rsi14_recent_min", "REAL"),
+            ("rsi14_fade", "INTEGER"), ("daily_chg_pct", "REAL"),
+            ("flow_prev5_wan", "REAL"), ("flow_inflow_streak", "INTEGER"),
+            ("flow_outflow_streak", "INTEGER"),
+            ("premium_q20_1y", "REAL"), ("premium_rank_1y", "REAL"),
+            ("fx_code", "TEXT"), ("fx_rate", "REAL"), ("fx_date", "TEXT"),
+            ("fx_ret_pct", "REAL"), ("index_ret_pct", "REAL"),
+            ("iopv_est", "REAL"), ("iopv_date", "TEXT"), ("premium_basis", "TEXT"),
+            ("premium_lag", "REAL"), ("premium_iopv", "REAL"),
+            ("subscribe_status", "TEXT"), ("redeem_status", "TEXT"),
+            ("nav_source", "TEXT"), ("ths_snapshot_price", "REAL"), ("ths_snapshot_time", "TEXT"),
+            ("volume_ratio_20d", "REAL"), ("au_date", "TEXT"), ("au_daily_chg_pct", "REAL"),
+            ("au_stabilized", "INTEGER"), ("au_big_drop_volume", "INTEGER"),
+            ("high_120d", "REAL"), ("flow_date", "TEXT"), ("share_latest", "REAL"),
+            ("flow_1d_wan", "REAL"), ("flow_5d_wan", "REAL"), ("flow_20d_wan", "REAL"),
+            ("share_ytd_chg_pct", "REAL"), ("flow_eased", "INTEGER"), ("flow_accel", "INTEGER"),
+            ("cash_yield_short_ann", "REAL"), ("cash_yield_long_ann", "REAL"), ("cash_yield_year_ann", "REAL"),
+            ("cash_repo_rate", "REAL"), ("cash_repo_spread_bp", "REAL"), ("cash_worst_day_pct", "REAL"),
+            ("cash_worst_day_date", "TEXT"), ("cash_credit_shock", "INTEGER"),
+            ("nav_low_20d", "REAL"),
+            ("main_flow_date", "TEXT"), ("main_flow_1d_wan", "REAL"), ("main_flow_5d_wan", "REAL"),
+            ("main_flow_prev5_wan", "REAL"), ("main_flow_10d_wan", "REAL"),
+            ("main_flow_inflow_streak", "INTEGER"), ("prior_low_20d", "REAL"),
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE snapshots ADD COLUMN {col} {typ}")
@@ -327,7 +373,8 @@ def save_holdings(df: pd.DataFrame) -> None:
 # ---------------------------------------------------------------------------
 def save_snapshot(snapshot_date: str, diag: pd.DataFrame) -> None:
     cols = [
-        "date", "code", "name", "type", "index_code", "price", "nav", "nav_date", "shares",
+        "date", "code", "name", "type", "index_code", "price", "nav", "nav_date",
+        "nav_source", "ths_snapshot_price", "ths_snapshot_time", "shares",
         "cost_price", "market_value", "current_weight", "target_weight", "deviation",
         "pe", "pe_pct", "pe_window", "pb", "pb_pct", "pb_window", "dividend_yield",
         "erp", "erp_pct", "max_drawdown_250d", "rsi6", "corr_60d", "corr_250d", "dup_code", "dup_corr",
@@ -336,12 +383,29 @@ def save_snapshot(snapshot_date: str, diag: pd.DataFrame) -> None:
         "anchor_priority", "anchor_action", "anchor_reason",
         "fund_scale", "avg_amount_20d", "tracking_error", "tracking_difference",
         "quality_grade", "quality_note", "fee_rate", "fee_tip",
-        "stop_loss", "grid_up_pct", "grid_down_pct",
+        "stop_loss", "stop_soft", "grid_up_pct", "grid_down_pct",
         "status_tag", "tags", "data_date", "valuation_date", "notes",
         "is_dividend", "is_qdii", "is_bond", "is_commodity",
         "ret_20d", "ret_60d", "excess_60d", "above_ma20", "pool_type",
+        "rsi14", "rsi14_rebound", "rsi14_prev", "rsi14_recent_min", "rsi14_fade", "daily_chg_pct",
+        "nav_ma20", "nav_ma20_slope_pct",
+        "ma50", "low_60d", "nav_low_20d", "volume_ratio_20d", "au_date", "au_daily_chg_pct",
+        "au_stabilized", "au_big_drop_volume", "premium_q20_1y", "premium_rank_1y",
+        "high_120d", "flow_date", "share_latest", "flow_1d_wan", "flow_5d_wan",
+        "flow_prev5_wan", "flow_inflow_streak", "flow_outflow_streak",
+        "flow_20d_wan", "share_ytd_chg_pct", "flow_eased", "flow_accel",
+        "main_flow_date", "main_flow_1d_wan", "main_flow_5d_wan", "main_flow_prev5_wan",
+        "main_flow_10d_wan", "main_flow_inflow_streak", "prior_low_20d",
+        "cash_yield_short_ann", "cash_yield_long_ann", "cash_yield_year_ann",
+        "cash_repo_rate", "cash_repo_spread_bp", "cash_worst_day_pct",
+        "cash_worst_day_date", "cash_credit_shock",
+        "fx_code", "fx_rate", "fx_date", "fx_ret_pct", "index_ret_pct",
+        "iopv_est", "iopv_date", "premium_basis", "premium_lag", "premium_iopv",
+        "subscribe_status", "redeem_status",
     ]
     df = diag.copy()
+    # 快照日期以入参为准（快照日与行情日解耦：diag 内的 date 列可能仍是上一日）
+    df["date"] = snapshot_date
     if "tags" in df.columns:
         df["tags"] = df["tags"].apply(lambda x: json.dumps(x, ensure_ascii=False) if isinstance(x, (list, tuple)) else x)
     for c in cols:
@@ -532,16 +596,21 @@ def cancel_batch(batch_id: int) -> dict | None:
 
 
 def signal_action_type(signal: dict) -> str | None:
-    """把行动清单条目映射为批次 action_type（P0清仓/P1合并/P3减仓/P5止盈/P2补仓/QDII分批）。"""
+    """把行动清单条目映射为批次 action_type（P0清仓/P1合并/P3减仓/P3加仓/P5止盈/P2补仓/QDII分批）。"""
     pri = signal.get("priority")
     reason = str(signal.get("reason") or "")
+    action = str(signal.get("action") or "")
     if pri == "P0":
         return "P0清仓"
     if pri == "P1":
         return "P1合并"
     if pri == "P3":
-        return "P3减仓"
+        # 替代锚触发的 P3 可能是「分批买入」而非减仓，两者批次口径不同
+        return "P3加仓" if ("买入" in action or "加仓" in action) else "P3减仓"
     if pri == "P5":
+        # 分层溢价回归 / 技术位减仓与盈利止盈区分，便于批次跟踪
+        if any(k in reason or k in action for k in ("溢价", "MA50", "低点")):
+            return "P5溢价减仓"
         return "P5止盈"
     if pri == "P2":
         if "分批执行" in reason or signal.get("plan_batches"):
@@ -554,8 +623,8 @@ def _signal_batch_plan(signal: dict) -> tuple[str, int, float | None] | None:
     atype = signal_action_type(signal)
     if not atype:
         return None
-    if atype == "QDII分批":
-        plan = int(signal.get("plan_batches") or RC.QDII_BUY_GATE["batches"] or 3)
+    if atype in ("QDII分批", "P3加仓") and signal.get("plan_batches"):
+        plan = int(signal.get("plan_batches") or 1)
         amt = signal.get("batch_amount")
         if amt is None:
             amt = signal.get("suggested_amount")

@@ -23,22 +23,27 @@ def _grade_amount(v: float | None) -> tuple[str | None, str | None]:
     return None, "缺失"
 
 
-def _grade_te(v: float | None) -> tuple[str | None, str | None]:
+def _grade_te(v: float | None, relax: float = 1.0) -> tuple[str | None, str | None]:
     if v is None:
         return None, "缺失"
     for r in RC.QUALITY_RULES["tracking_error_pct"]:
-        if v <= r["max"]:
+        if v <= r["max"] * relax:
             return r["level"], r["label"]
     return None, "缺失"
 
 
 def evaluate(scale_yi: float | None, avg_amount_yi: float | None,
-             te_pct: float | None) -> dict:
-    """返回 {quality_grade, quality_note}；数据缺失时显式标注，不推断。"""
+             te_pct: float | None, te_caliber: str | None = None) -> dict:
+    """返回 {quality_grade, quality_note}；数据缺失时显式标注，不推断。
+
+    te_caliber="price" 表示跟踪误差按价格指数口径计算（不含股息再投资，系统性偏高），
+    此时阈值按 RC.TE_PRICE_RELAX 放宽并在备注中显式标注，避免误判降级。
+    """
+    relax = RC.TE_PRICE_RELAX if te_caliber == "price" else 1.0
     items = [
         ("规模", scale_yi, _grade_scale(scale_yi), "亿"),
         ("20日均成交额", avg_amount_yi, _grade_amount(avg_amount_yi), "亿"),
-        ("跟踪误差", te_pct, _grade_te(te_pct), "%"),
+        ("跟踪误差", te_pct, _grade_te(te_pct, relax), "%"),
     ]
     levels: list[str] = []
     parts: list[str] = []
@@ -49,7 +54,10 @@ def evaluate(scale_yi: float | None, avg_amount_yi: float | None,
             continue
         levels.append(level)
         v_txt = f"{val:.3f}".rstrip("0").rstrip(".") if unit == "%" else f"{val:.2f}"
-        parts.append(f"{label} {v_txt}{unit}（{word}）")
+        txt = f"{label} {v_txt}{unit}（{word}）"
+        if label == "跟踪误差" and relax != 1.0:
+            txt += f"（价格指数口径，不含股息再投资，阈值已放宽×{relax:g}）"
+        parts.append(txt)
 
     if "fail" in levels:
         grade = RC.QUALITY_GRADES["fail"]

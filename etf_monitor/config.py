@@ -103,13 +103,30 @@ PE_PCT_HIGH = 70.0       # >70% 偏高
 PE_PCT_EXTREME = 90.0    # >90% 高估
 DIV_YIELD_LOW = 5.0      # 股息率 >=5% 低估
 DIV_YIELD_HIGH = 4.0     # 股息率 <4% 偏高；4%~5% 合理
+# 港股通红利类（如 513920 港股通央企红利）股息率中枢长期高于 A 股红利指数约 1pp，
+# 若直接套用 A 股阈值会长期停留在「低估」，故单列口径（仅在 DIV_YIELD_OVERRIDES 中显式引用）
+DIV_YIELD_HK_LOW = 5.5
+DIV_YIELD_HK_HIGH = 4.5
+DIV_YIELD_OVERRIDES = {
+    "513920": {"low": DIV_YIELD_HK_LOW, "high": DIV_YIELD_HK_HIGH,
+               "reason": "港股通央企红利股息率中枢高于 A 股红利指数约 1pp"},
+}
+
+
+def div_thresholds(code: str) -> tuple[float, float]:
+    """返回 (低估阈值, 偏高阈值)；港股红利等特例见 DIV_YIELD_OVERRIDES。"""
+    ov = DIV_YIELD_OVERRIDES.get(str(code))
+    if ov:
+        return float(ov["low"]), float(ov["high"])
+    return float(DIV_YIELD_LOW), float(DIV_YIELD_HIGH)
 # QDII 溢价分级（2% / 5% / 8% / 10%，见 rules_config.PREMIUM_TIERS）
 # 跨境 ETF 三档：<8% 优选 / 8%~10% 观望 / >=10% 放弃
 PREMIUM_NOTICE = 2.0     # >2% 溢价关注
 PREMIUM_WARN = 5.0       # >5% 高溢价警告
 PREMIUM_STRONG = 8.0     # >=8% 观望（原 >8% 强溢价警告已被三档覆盖）
 PREMIUM_ABANDON = 10.0   # >=10% 放弃
-CORR_WARN = 0.9          # 相关性 >0.9 重复配置
+CORR_WARN = 0.9          # 250日相关性 >0.9 视为重复配置（主判据）
+CORR_SHORT_WARN = 0.95   # 60日短周期相关性仅作「观察」提示，不触发 P1 清仓
 DEVIATION_WARN = RC.REBALANCE["deviation_pp"]   # 权重偏离 ±5pp 触发再平衡
 REBALANCE_QUARTER_MONTHS = RC.REBALANCE["quarter_months"]  # 季度再平衡检查窗口
 
@@ -120,7 +137,8 @@ PCT_MIN_YEARS = 3
 # 诊断表字段顺序
 DIAG_COLUMNS = [
     "date", "code", "name", "type", "index_code",
-    "price", "nav", "nav_date", "shares", "cost_price",
+    "price", "nav", "nav_date", "nav_source", "ths_snapshot_price", "ths_snapshot_time",
+    "shares", "cost_price",
     "market_value", "current_weight", "target_weight", "deviation",
     "pe", "pe_pct", "pe_window", "pb", "pb_pct", "pb_window",
     "dividend_yield", "erp", "erp_pct",
@@ -131,8 +149,23 @@ DIAG_COLUMNS = [
     "anchor_priority", "anchor_action", "anchor_reason",
     "fund_scale", "avg_amount_20d", "tracking_error", "tracking_difference",
     "quality_grade", "quality_note", "fee_rate", "fee_tip",
-    "stop_loss", "grid_up_pct", "grid_down_pct",
+    "stop_loss", "stop_soft", "grid_up_pct", "grid_down_pct",
     "ret_20d", "ret_60d", "excess_60d", "above_ma20", "pool_type",
+    "rsi14", "rsi14_rebound", "rsi14_prev", "rsi14_recent_min", "rsi14_fade", "daily_chg_pct",
+    "nav_ma20", "nav_ma20_slope_pct",
+    "ma50", "low_60d", "nav_low_20d", "volume_ratio_20d", "au_date", "au_daily_chg_pct",
+    "au_stabilized", "au_big_drop_volume", "premium_q20_1y", "premium_rank_1y",
+    "high_120d", "flow_date", "share_latest", "flow_1d_wan", "flow_5d_wan",
+    "flow_prev5_wan", "flow_inflow_streak", "flow_outflow_streak",
+    "flow_20d_wan", "share_ytd_chg_pct", "flow_eased", "flow_accel",
+    "main_flow_date", "main_flow_1d_wan", "main_flow_5d_wan", "main_flow_prev5_wan",
+    "main_flow_10d_wan", "main_flow_inflow_streak", "prior_low_20d",
+    "cash_yield_short_ann", "cash_yield_long_ann", "cash_yield_year_ann",
+    "cash_repo_rate", "cash_repo_spread_bp", "cash_worst_day_pct",
+    "cash_worst_day_date", "cash_credit_shock",
+    "fx_code", "fx_rate", "fx_date", "fx_ret_pct", "index_ret_pct",
+    "iopv_est", "iopv_date", "premium_basis", "premium_lag", "premium_iopv",
+    "subscribe_status", "redeem_status",
     "status_tag", "tags", "data_date", "valuation_date", "notes",
     "is_dividend", "is_qdii", "is_bond", "is_commodity",
 ]

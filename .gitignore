@@ -11,3 +11,10 @@ data/cache/
 
 # pytest 缓存
 .pytest_cache/
+
+# 助手工作目录（数据库备份、每日备忘，仅本地保留）
+.workbuddy/
+
+# 临时文件
+*.tmp
+*.bak

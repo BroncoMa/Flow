@@ -14,17 +14,28 @@ def _by_code(signals: list[dict]) -> dict[str, dict]:
     return {s["code"]: s for s in signals}
 
 
-def test_stop_loss_p0(base_diag):
-    """561380 电网（-32.56%、权重 1.69%）→ P0 清仓；不占用 P2。"""
+def test_stop_loss_double_condition(base_diag):
+    """561380 电网（-32.56%、权重 1.69%、PE分位 59.1%）→ 估值合理，不机械止损，降级 P4 观察。"""
     sigs = _by_code(R.build_signals(base_diag, CASH, TOTAL_ASSETS, True, True, rebalance_window=True))
     s = sigs["561380"]
-    assert s["priority"] == "P0"
-    assert "清仓" in s["action"]
-    assert "止损" in s["reason"]
-    assert "不占用 P2" in s["reason"]
-    assert s["suggested_amount"] and s["suggested_amount"] > 0
-    # 止损标的不会被 P2/P3 覆盖
-    assert s["priority"] != "P2"
+    assert s["priority"] == "P4"
+    assert "不机械止损" in s["reason"]
+    assert "清仓" not in s["action"]
+    # 双条件判定：估值偏低 -> soft；估值偏高 -> P0
+    assert R.stop_verdict(-32.56, 1.69, 59.1, None, None) == (0, 1)
+    assert R.stop_verdict(-32.56, 1.69, 85.0, None, None) == (1, 0)
+    # 趋势破位（跌破20日均线且 RSI6<40）同样触发 P0
+    assert R.stop_verdict(-32.56, 1.69, 59.1, False, 32.0) == (1, 0)
+    # 未达亏损/权重条件不触发
+    assert R.stop_verdict(-10.0, 1.69, 90.0, None, None) == (0, 0)
+    assert R.stop_verdict(-32.56, 5.0, 90.0, None, None) == (0, 0)
+    # 显式 stop_loss=1（估值偏高确认）仍出 P0
+    d = base_diag.copy()
+    d.loc[d["code"] == "561380", "stop_loss"] = 1
+    d.loc[d["code"] == "561380", "stop_soft"] = 0
+    s2 = _by_code(R.build_signals(d, CASH, TOTAL_ASSETS, True, True, rebalance_window=True))["561380"]
+    assert s2["priority"] == "P0"
+    assert "清仓" in s2["action"] and "止损" in s2["reason"]
 
 
 def test_duplicate_protect(base_diag):
@@ -59,12 +70,18 @@ def test_target_weight(base_diag):
         assert "清仓" in s["action"]
         assert "目标权重 0%" in s["action"]
         assert "减半" not in s["action"]
-    # 构造低配 >5pp → 必须出 P2 补仓
+    # 构造低配 >5pp → 必须出 P2 补仓（159915 已纳入成长宽基框架，补足框架三条件字段使其通过闸门）
     d = base_diag.copy()
     d.loc[d["code"] == "159915", "target_weight"] = 20.0
     d.loc[d["code"] == "159915", "deviation"] = round(
         float(d.loc[d["code"] == "159915", "current_weight"].iloc[0]) - 20.0, 2
     )
+    for k, v in {
+        "flow_1d_wan": 100000.0, "flow_5d_wan": 1000000.0, "flow_20d_wan": 2000000.0,
+        "nav": 2.352, "nav_ma20": 2.30, "nav_ma20_slope_pct": 0.10,
+        "rsi14": 45.0, "rsi14_prev": 38.0, "rsi14_recent_min": 33.0,
+    }.items():
+        d.loc[d["code"] == "159915", k] = v
     sigs2 = _by_code(R.build_signals(d, CASH, TOTAL_ASSETS, True, True, rebalance_window=True))
     s2 = sigs2["159915"]
     assert s2["priority"] == "P2"
@@ -133,11 +150,17 @@ def test_fee_drag():
 
 
 def test_liquidity_tip(base_diag):
-    """流动性差 ETF 拆分多日提示：电网 0.33亿触发分2~3日；央企红利/ai 不触发。"""
+    """流动性差 ETF 拆分多日提示：带金额建议时追加；无金额（P6）不追加。"""
     d = base_diag.copy()
     d["avg_amount_20d"] = d["code"].map({"561380": 0.326, "513920": 0.740, "515070": 1.018})
+    # 561380 止损确认（P0 带金额）才可能触发流动性提示
+    d.loc[d["code"] == "561380", "stop_loss"] = 1
+    d.loc[d["code"] == "561380", "stop_soft"] = 0
+    # 511130 P3 清仓带金额，且成交额 <0.2 亿 -> 拆分多日
+    d.loc[d["code"] == "511130", "avg_amount_20d"] = 0.15
     sigs = _by_code(R.build_signals(d, CASH, TOTAL_ASSETS, True, True, rebalance_window=True))
     assert "分2~3日执行" in sigs["561380"]["reason"]
+    assert "拆分多日交易" in sigs["511130"]["reason"]
     assert "日均成交额" not in sigs["513920"]["reason"]  # P6 无金额建议，不追加
     assert "日均成交额" not in sigs["515070"]["reason"]  # 1.02亿 > 0.5亿，不触发
     assert "拆分多日交易" in (R.liquidity_tip(0.15) or "")

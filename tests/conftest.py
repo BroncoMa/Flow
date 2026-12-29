@@ -44,7 +44,7 @@ _RAW = [
     ("159915", "创业板ETF易方达", 2.352, 3300, 2.863, 8.0, 52.15, 45.9, None, None, "510500", 0.952, 0.20,
      {}, {}),
     ("518680", "金ETF富国", 7.891, 2558, 8.257, 11.0, None, None, None, None, None, None, 0.50,
-     dict(is_commodity=1), dict(gold={"price": 3663.0, "date": "2026-12-18"})),
+     dict(is_commodity=1), dict(gold={"price": 3663.0, "date": "2026-12-18", "pct_3y": 55.0})),
     ("159866", "日经ETF工银", 1.508, 4000, 1.281, 0.0, None, None, None, 2.31, "159513", 0.906, 0.25,
      dict(is_qdii=1), dict(premium_rate=2.31)),
     ("159920", "恒生ETF华夏", 1.295, 7300, 1.439, 0.0, None, None, None, -0.32, None, None, 0.50,
@@ -62,19 +62,20 @@ def build_diag() -> pd.DataFrame:
         dev = round(cur_w - target, 2)
         pnl_amount = round((price - cost) * shares, 2)
         pnl_pct = round((price / cost - 1.0) * 100.0, 2)
-        stop_loss = int(pnl_pct <= -20.0 and cur_w < 3.0)
+        stop_loss, stop_soft = R.stop_verdict(pnl_pct, cur_w, pe_pct, None, None)
         row = {
             "date": "2026-12-18", "code": code, "name": name, "type": C.TYPE_UNCLASSIFIED,
             "price": price, "shares": shares, "cost_price": cost,
             "market_value": mv, "current_weight": cur_w, "target_weight": target, "deviation": dev,
             "pe": pe, "pe_pct": pe_pct, "dividend_yield": div,
             "premium_rate": prem, "premium_grade": None,
-            "pnl_amount": pnl_amount, "pnl_pct": pnl_pct, "stop_loss": stop_loss,
+            "pnl_amount": pnl_amount, "pnl_pct": pnl_pct,
+            "stop_loss": stop_loss, "stop_soft": stop_soft,
             "dup_code": dup_code, "dup_corr": dup_corr, "fee_rate": fee,
             "anchor_name": None, "anchor_value": None, "anchor_judge": None, "anchor_state": None,
             "anchor_priority": None, "anchor_action": None, "anchor_reason": None,
             "rsi6": None, "status_tag": "", "tags": [],
-            "data_date": "2026-12-18", "notes": "",
+            "data_date": "2026-12-18", "notes": "", "pool_type": "core",
             "is_dividend": 0, "is_qdii": 0, "is_bond": 0, "is_commodity": 0,
         }
         row.update(flags)
@@ -85,8 +86,8 @@ def build_diag() -> pd.DataFrame:
             for k in ("anchor_name", "anchor_value", "anchor_judge", "anchor_state",
                       "anchor_priority", "anchor_action", "anchor_reason"):
                 row[k] = anc.get(k)
-            row["status_tag"] = anc["anchor_tag"]
-            row["tags"] = [t for t in tags if t != row["status_tag"]]
+            # 与生产口径一致：status_tag 保留 classify() 语义，不被 anchor_tag 覆盖
+            row["tags"] = [t for t in tags if t != anc.get("anchor_tag")]
         rows.append(row)
     return pd.DataFrame(rows)
 
