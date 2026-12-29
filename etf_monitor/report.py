@@ -129,6 +129,29 @@ def _framework_overview(diag: pd.DataFrame, signals: list[dict]) -> list[dict]:
     return out_rows
 
 
+def _p3_override_notes(diag: pd.DataFrame, signals: list[dict], codes: set[str] | None = None) -> list[str]:
+    """P3 目标权重归零清仓对 §6 买卖点框架的覆盖提醒（报告与页面共用）。"""
+    names = {str(r.get("code")): r.get("name") for r in diag.to_dict("records")} if not diag.empty else {}
+    hit: list[str] = []
+    for s in signals or []:
+        if str(s.get("priority")) != "P3" or "目标权重 0%" not in str(s.get("action") or ""):
+            continue
+        code = str(s.get("code"))
+        if codes is not None and code not in codes:
+            continue
+        sec = RC.FRAMEWORK_SECTION_BY_CODE.get(code)
+        if sec:
+            hit.append(f"{code} {names.get(code, s.get('name') or '')}（{sec}）")
+    if not hit:
+        return []
+    return [
+        "> ⚠️ **P3 清仓覆盖提醒**：" + "、".join(hit) + " 的目标权重为 0%，"
+        "§4 的「P3 建议清仓（目标权重 0%）」为组合层执行指令，**优先于对应 §6 买卖点框架的全部买点与卖点判定**；"
+        "即使框架买点全部满足，也不得据此加仓或暂缓清仓。如需按框架管理现有持仓，"
+        "请先在配置表设置目标权重并重新刷新数据。"
+    ]
+
+
 def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float, cash: float,
                    warnings: list[str] | None = None, refresh_time: str | None = None) -> str:
     warnings = warnings or []
@@ -301,6 +324,9 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
 
     # ---------------- 4. 行动清单 ----------------
     out.append("## 4. 行动清单（按优先级）\n")
+    out.extend(_p3_override_notes(diag, signals))
+    if signals:
+        out.append("")
     if not signals:
         out.append("（无）\n")
     else:
@@ -367,13 +393,27 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             out.append("| 代码 | 名称 | 主锚 / 替代锚 | 当前读数 | 判断 | 状态 |")
             out.append("|---|---|---|---|---|---|")
             for r in anchor_recs:
+                code = str(r.get("code"))
                 state = r.get("anchor_state") or "—"
-                state_txt = f"⚠️ {state}" if state == "降级" else state
+                judge = r.get("anchor_judge") or "—"
+                if code in RC.FRAMEWORK_TAKEOVER_ANCHORS:
+                    state_txt = f"✅ 已接管（{RC.FRAMEWORK_SECTION_BY_CODE.get(code, '§6')}）"
+                    from . import anchors as _A
+                    judge = (_A.ANCHOR_RULES.get(code) or {}).get("fallback_note", judge)
+                else:
+                    state_txt = f"⚠️ {state}" if state == "降级" else state
                 out.append(
                     f"| {r.get('code')} | {r.get('name')} | {r.get('anchor_name') or '—'} | "
-                    f"{r.get('anchor_value') or '—'} | {r.get('anchor_judge') or '—'} | {state_txt} |"
+                    f"{r.get('anchor_value') or '—'} | {judge} | {state_txt} |"
                 )
             out.append("")
+            covered = [r for r in anchor_recs if str(r.get("code")) in RC.FRAMEWORK_TAKEOVER_ANCHORS]
+            if covered:
+                out.append(
+                    "> 说明：" + "、".join(f"{r.get('code')} {r.get('name')}" for r in covered)
+                    + " 估值主锚虽不可得，但已由对应 §6 买卖点框架接管，不再计入「主锚降级 / 需人工确认」清单。"
+                )
+                out.append("")
 
         out.append("### 5.3 规模、流动性与费率\n")
         out.append("| 代码 | 名称 | 规模(亿) | 20日均额(亿) | 跟踪误差% | 跟踪差异% | 质量评级 | 年费率 | 费率提示 |")
@@ -436,6 +476,10 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
         out.append("> 买点 = 框架条件同时满足（部分框架另加估值否决；类现金 ETF 指折溢价与 carry 条件满足、可作现金配置）；"
                    "卖点 = 任一触发；判定细则见 §6.3–§6.10 各节脚注，最终动作以 §4 行动清单为准。")
         out.append("")
+        p3_notes = _p3_override_notes(diag, signals)
+        if p3_notes:
+            out.extend(p3_notes)
+            out.append("")
 
     cross_rows = [r for r in diag.to_dict("records") if r.get("fx_code")]
     if cross_rows:
@@ -891,6 +935,9 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             return "✅" if ok is True else "❌" if ok is False else "—"
 
         out.append("### 6.8 蓝筹宽基 ETF 买卖点框架（510300，资金托底 + 超卖修复）\n")
+        if any((_cnum(r.get("target_weight")) or 0.0) <= 0 for r in bluechip_rows):
+            out.extend(_p3_override_notes(diag, signals, codes={"510300"}))
+            out.append("")
         c_buy, c_sell = [], []
         for r in bluechip_rows:
             f1, f5, f20 = (_cnum(r.get(k)) for k in ("flow_1d_wan", "flow_5d_wan", "flow_20d_wan"))
@@ -973,11 +1020,6 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             f"PE 分位 ≥{float(bcf['pe_pct_veto']):.0f}%（偏高）一票否决、不追高。"
             "蓝筹宽基折溢价极小，仅作参考、不设溢价门禁。"
         )
-        if any((_cnum(r.get("target_weight")) or 0.0) <= 0 for r in bluechip_rows):
-            out.append(
-                "> 提示：配置表 510300 目标权重为 0%，核心再平衡 P3「建议清仓（目标权重 0%）」优先于本框架的 P5 出场；"
-                "如需按本框架管理现有持仓，请在配置表设置目标权重。"
-            )
         out.append("")
 
     growth_rows = [r for r in diag.to_dict("records")
@@ -1108,6 +1150,9 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             return "✅" if ok is True else "❌" if ok is False else "—"
 
         out.append("### 6.10 港股宽基 ETF 买卖点框架（159920，底部震荡 + 主力资金流向）\n")
+        if any((_hnum(r.get("target_weight")) or 0.0) <= 0 for r in hangseng_rows):
+            out.extend(_p3_override_notes(diag, signals, codes={"159920"}))
+            out.append("")
         h_buy, h_sell = [], []
         for r in hangseng_rows:
             m1, m5, m5p, m10 = (_hnum(r.get(k)) for k in (
@@ -1200,11 +1245,6 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
             out.append(
                 f"> 费率提示：159920 综合费率 {fee_h:.2f}%/年，在港股 ETF 中偏高（同类低费率约 0.15%~0.50%），"
                 "长期持有持续侵蚀收益，属持有成本约束而非买卖点触发条件。"
-            )
-        if any((_hnum(r.get("target_weight")) or 0.0) <= 0 for r in hangseng_rows):
-            out.append(
-                "> 提示：配置表 159920 目标权重为 0%，核心再平衡 P3「建议清仓（目标权重 0%）」优先于本框架的 P5 出场；"
-                "如需按本框架管理现有持仓，请在配置表设置目标权重。"
             )
         out.append("")
 
@@ -1395,7 +1435,7 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
         if r.get("status_tag") == "数据缺失":
             flags_.append("关键估值数据缺失")
         if str(r.get("anchor_state") or "") == "降级":
-            flags_.append("主锚降级")
+            flags_.append("主锚已由框架接管" if str(r.get("code")) in RC.FRAMEWORK_TAKEOVER_ANCHORS else "主锚降级")
         flag_txt = f"（{'、'.join(flags_)}）" if flags_ else ""
         note_lines.append(f"- **{r.get('code')} {r.get('name')}**{flag_txt}：{'；'.join(segs)}")
     if note_lines:
@@ -1405,13 +1445,23 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
     out.append("")
 
     out.append("### 9.3 数据质量与告警\n")
-    degraded = [r for r in diag.to_dict("records") if str(r.get("anchor_state") or "") == "降级"]
+    recs_q = diag.to_dict("records")
+    degraded = [r for r in recs_q
+                if str(r.get("anchor_state") or "") == "降级"
+                and str(r.get("code")) not in RC.FRAMEWORK_TAKEOVER_ANCHORS]
+    covered = [r for r in recs_q if str(r.get("code")) in RC.FRAMEWORK_TAKEOVER_ANCHORS]
     q_lines: list[str] = []
     if degraded:
         q_lines.append(
             "- 主锚降级（数据缺失，使用替代锚 / 需人工确认）："
             + "、".join(f"{r.get('code')} {r.get('name')}" for r in degraded)
             + "（判断依据见 §5.2）"
+        )
+    for r in covered:
+        q_lines.append(
+            f"- {r.get('code')} {r.get('name')}：主锚估值数据缺失，"
+            f"已由 {RC.FRAMEWORK_TAKEOVER_ANCHORS.get(str(r.get('code')))} 接管，"
+            "不再计入「主锚降级 / 需人工确认」（判断依据见 §5.2）"
         )
     for w in warnings:
         q_lines.append(f"- ⚠️ 数据源告警：{w}")
@@ -1427,8 +1477,16 @@ def build_markdown(diag: pd.DataFrame, signals: list[dict], total_assets: float,
     return "\n".join(out)
 
 
-def save_markdown(md: str, data_date: str) -> str:
+def save_markdown(md: str, report_date: str | None = None) -> str:
+    """保存日报，文件名按『报告生成日 / 持仓快照日』命名，避免与行情日混淆。
+
+    报告正文顶部已标明「报告生成 / 行情基准 / 持仓快照」三元组；
+    文件名只用报告日，保证每次刷新都能对应到当天生成的文件。
+    """
+    date_str = str(
+        report_date or S.get_config("snapshot_date") or datetime.now().strftime("%Y-%m-%d")
+    )[:10]
     C.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    path = C.EXPORT_DIR / f"etf_report_{data_date}.md"
+    path = C.EXPORT_DIR / f"etf_report_{date_str}.md"
     path.write_text(md, encoding="utf-8")
     return str(path)

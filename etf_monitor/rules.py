@@ -1449,6 +1449,12 @@ def build_signals(diag: pd.DataFrame, cash: float, total_assets: float,
                 if tgt <= 0:
                     action = "建议清仓（目标权重 0%）"
                     reason = f"当前权重 {cur:.1f}%，目标 0.0%，超配 {dev:+.1f} 个百分点（目标权重为 0）→ 建议清仓"
+                    sec = RC.FRAMEWORK_SECTION_BY_CODE.get(str(r.get("code")))
+                    if sec:
+                        reason += (
+                            f"；⚠️ 组合层 P3 清仓优先于 {sec} 买卖点框架信号"
+                            "（框架买点满足也不得加仓/暂缓清仓，详见 §6.1 覆盖提醒）"
+                        )
                 else:
                     action = "建议减仓"
                     reason = f"当前权重 {cur:.1f}%，目标 {tgt:.1f}%，超配 {dev:+.1f} 个百分点，建议减仓"

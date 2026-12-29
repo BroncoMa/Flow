@@ -47,7 +47,8 @@ ANCHOR_RULES: dict[str, dict] = {
         "type": "missing",
         "params": {"pe_pct_low": 50.0, "div_min": 3.5, "pe_pct_high": 70.0, "erp_pct_low": 20.0},
         "actions": {"偏高": ("P4", "暂停买入/提示止盈"), "吸引力显现": ("P3", "可加仓")},
-        "fallback_note": "降级为持有/观察，需人工确认恒指 PE/股息率数据源",
+        "fallback_note": "主锚（恒指 PE/股息率）数据源不可得，已由 §6.10 港股宽基 ETF 买卖点框架接管（不依赖恒指 PE/股息率），不再计入主锚降级/需人工确认",
+        "takeover": "§6.10 港股宽基 ETF 买卖点框架（底部震荡 + 主力资金流向）",
         "aux_note": "辅锚 恒指风险溢价分位（1/PE − 10Y美债）：待补数据源（缺恒指 PE）",
     },
     "513920": {

@@ -501,7 +501,7 @@ class DataSource:
             return None
 
     # ------------------------------------------------------------------
-    # 基金份额规模（同花顺基金页，季度披露；用于 ETF 质量门槛的「规模」）
+    # 基金费率信息（同花顺基金页；份额规模为季度滞后披露，仅作日频份额缺失时的兜底）
     # ------------------------------------------------------------------
     def fetch_fund_info_ths(self, code: str) -> dict | None:
         cache_name = f"fund_info_ths_{code}"
@@ -520,15 +520,15 @@ class DataSource:
             }
 
         try:
-            info = _retry(_call, f"基金信息 {code}", attempts=2, delay=1.0)
+            info = _retry(_call, f"基金费率信息 {code}", attempts=3, delay=1.0)
             write_cache(pd.DataFrame([info]), cache_name)
             return info
         except Exception as e:  # noqa: BLE001
             cached = read_cache(cache_name)
             if cached is not None and not cached.empty:
-                self._warn(f"{code} 基金份额规模接口失败，使用本地缓存：{e}")
+                self._warn(f"{code} 费率信息接口失败，使用本地缓存（份额规模已由交易所日频口径提供）：{e}")
                 return cached.iloc[0].to_dict()
-            self._warn(f"{code} 基金份额规模获取失败：{e}")
+            self._warn(f"{code} 费率信息获取失败（份额规模已由交易所日频口径提供）：{e}")
             return None
 
     # ------------------------------------------------------------------

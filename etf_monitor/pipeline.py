@@ -223,18 +223,23 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
 
     # 1) ETF 行情（顺序拉取：新浪接口内部使用 py_mini_racer 解密，并发会导致 V8 初始化崩溃）
     hists = {c: ds.fetch_etf_hist(c) for c in codes}
-    # 1.5) 基金份额规模（质量门槛用，同花顺季度披露，单只请求有缓存兜底）
+    # 1.5) 基金费率信息（同花顺基金页；份额规模为季度滞后披露，仅作日频份额缺失时的兜底）
     fund_infos = {c: ds.fetch_fund_info_ths(c) for c in codes}
-    # 1.55) 上交所日频份额（资金流框架用，仅对配置标的请求；增量缓存）
+    # 1.55) 交易所日频份额（规模统一口径 + 资金流框架；覆盖全部配置标的，增量缓存）
     flow_share_data: dict = {}
-    share_codes = list(dict.fromkeys(
+    priority_codes = list(dict.fromkeys(
         [*RC.ETF_FLOW_FRAMEWORK["codes"], *RC.BROAD_FLOW_FRAMEWORK["codes"],
          *RC.BLUECHIP_FRAMEWORK["codes"], *RC.GROWTH_FRAMEWORK["codes"],
          *RC.SECTOR_FRAMEWORK["codes"]]
     ))
-    for c in [c for c in share_codes if c in codes]:
+    code_set = {str(c) for c in codes}
+    share_targets = [str(c) for c in priority_codes if str(c) in code_set]
+    share_targets += [str(c) for c in codes if str(c) not in set(share_targets)]
+    for c in share_targets:
+        if not (c.isdigit() and len(c) == 6):
+            continue
         # 沪市（5/6 开头）走上交所日频份额；深市（1 开头）走深交所日频份额
-        if str(c).startswith("1"):
+        if c.startswith("1"):
             if hasattr(ds, "fetch_szse_etf_shares"):
                 df_sh = ds.fetch_szse_etf_shares(c)
             else:
@@ -1088,10 +1093,14 @@ def run_refresh(codes: list[str], instruments: pd.DataFrame, holdings: pd.DataFr
         # ---- ETF 质量门槛（规模 / 20日日均成交额 / 年化跟踪误差）----
         finfo = fund_infos.get(c) or {}
         fund_scale = None
-        if flow_sig and flow_sig.get("share_latest") and nav:
-            # 上交所日频份额口径更及时（同花顺季度披露常滞后一季）
-            fund_scale = round(float(flow_sig["share_latest"]) * float(nav) / 1e8, 2)
-        elif finfo.get("share_yi") and nav:
+        df_sh = flow_share_data.get(str(c))
+        if df_sh is not None and not df_sh.empty and {"date", "shares"} <= set(df_sh.columns) and nav:
+            sorted_sh = df_sh.sort_values("date")
+            share_vals = pd.to_numeric(sorted_sh["shares"], errors="coerce").dropna()
+            if not share_vals.empty:
+                # 统一口径：交易所日频份额 × 净值（亿元），比同花顺季度披露更及时
+                fund_scale = round(float(share_vals.iloc[-1]) * float(nav) / 1e8, 2)
+        if fund_scale is None and finfo.get("share_yi") and nav:
             fund_scale = round(float(finfo["share_yi"]) * nav, 2)
         avg_amount_20d = M.avg_amount_yi(hist)
         tracking_error = None

@@ -50,15 +50,20 @@ def test_anchor_tag_does_not_override_status(base_diag):
 
 
 def test_portfolio_missing_union(base_diag, tmp_db):
+    """159920 已由 §6.10 港股宽基框架接管，不再计入主锚降级/需人工确认。"""
     ps = P.summarize(base_diag, TOTAL_ASSETS, CASH)
-    assert ps["missing_count"] >= 3
-    for code in ("159866", "159920", "513920"):
+    assert ps["missing_count"] >= 2
+    for code in ("159866", "513920"):
         assert code in ps["missing_codes"]
-    assert ps["degraded_count"] >= 3
-    assert set(ps["degraded_codes"]) >= {"159866", "159920", "513920"}
+    assert "159920" not in ps["missing_codes"]
+    assert "159920" in ps["framework_covered_codes"]
+    assert ps["degraded_count"] >= 2
+    assert set(ps["degraded_codes"]) >= {"159866", "513920"}
+    assert "159920" not in ps["degraded_codes"]
     alerts = P.health_alerts(ps)
     assert any("主锚降级" in a for a in alerts)
     assert any("关键估值数据缺失" in a for a in alerts)
+    assert any("159920" in a and "已由专属买卖点框架接管" in a for a in alerts)
 
 
 def test_missing_row_single(base_diag, tmp_db):

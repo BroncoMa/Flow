@@ -35,12 +35,18 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
         corr = _num(r.get("dup_corr"))
         if dc and corr is not None and corr > C.CORR_WARN:
             pairs.add(tuple(sorted((str(r["code"]), str(dc)))))
-    missing_value = [r for r in rows if r.get("status_tag") == "数据缺失"]
-    degraded = [r for r in rows if str(r.get("anchor_state") or "") == "降级"]
-    # 缺失统计口径：关键估值数据缺失 与 主锚降级 取并集（去重按代码）
+    # 已由专属买卖点框架接管的标的：主锚估值缺失不再计入「需人工确认」统计
+    takeover = set(RC.FRAMEWORK_TAKEOVER_ANCHORS)
+    covered_codes = sorted({str(r.get("code")) for r in rows if str(r.get("code")) in takeover})
+    missing_value = [r for r in rows
+                     if r.get("status_tag") == "数据缺失" and str(r.get("code")) not in takeover]
+    degraded = [r for r in rows
+                if str(r.get("anchor_state") or "") == "降级" and str(r.get("code")) not in takeover]
+    # 缺失统计口径：关键估值数据缺失 与 主锚降级 取并集（去重按代码；已被框架接管的标的除外）
     missing_codes = sorted({
         str(r.get("code")) for r in rows
-        if r.get("status_tag") == "数据缺失" or str(r.get("anchor_state") or "") == "降级"
+        if str(r.get("code")) not in takeover
+        and (r.get("status_tag") == "数据缺失" or str(r.get("anchor_state") or "") == "降级")
     })
     missing_value_codes = sorted({str(r.get("code")) for r in missing_value})
     degraded_codes = sorted({str(r.get("code")) for r in degraded})
@@ -84,6 +90,7 @@ def summarize(diag: pd.DataFrame, total_assets: float, cash: float) -> dict:
         "missing_value_codes": missing_value_codes,
         "degraded_count": len(degraded_codes),
         "degraded_codes": degraded_codes,
+        "framework_covered_codes": covered_codes,
         "target_sum": sum(_num(r.get("target_weight")) or 0.0 for r in rows),
         "pnl_amount": pnl_amount,
         "pnl_pct": (pnl_amount / cost_basis * 100.0) if cost_basis > 0 else None,
@@ -132,5 +139,10 @@ def health_alerts(s: dict) -> list[str]:
         alerts.append(
             f"{s['degraded_count']} 只标的主锚降级，使用替代锚/需人工确认："
             + "、".join(s.get("degraded_codes") or [])
+        )
+    for code in s.get("framework_covered_codes") or []:
+        alerts.append(
+            f"{code} 主锚估值缺失但已由专属买卖点框架接管（{RC.FRAMEWORK_TAKEOVER_ANCHORS[code]}），"
+            "不再计入「主锚降级 / 需人工确认」"
         )
     return alerts
